@@ -19,6 +19,14 @@ import (
 
 const schedulerLookahead = 15 * time.Second
 
+const (
+	subscriptionHealthInterval   = 10 * time.Minute
+	subscriptionHealthWarnWindow = time.Hour
+	// Small subscriptions are noisy; only warn once they have enough nodes.
+	subscriptionHealthMinNodes = 20
+	subscriptionHealthMinRate  = 0.2
+)
+
 // SubscriptionScheduler manages periodic subscription updates.
 type SubscriptionScheduler struct {
 	subManager     *SubscriptionManager
@@ -96,6 +104,12 @@ func (s *SubscriptionScheduler) Start() {
 		defer s.wg.Done()
 		scanloop.Run(s.stopCh, scanloop.DefaultMinInterval, scanloop.DefaultJitterRange, s.tick)
 	}()
+
+	s.wg.Add(1)
+	go func() {
+		defer s.wg.Done()
+		s.runHealthMonitor()
+	}()
 }
 
 // Stop signals the scheduler to stop and waits for it to finish.
@@ -103,6 +117,60 @@ func (s *SubscriptionScheduler) Stop() {
 	close(s.stopCh)
 	s.cancelDownload()
 	s.wg.Wait()
+}
+
+// runHealthMonitor periodically logs subscriptions whose routing health stays
+// low. Warnings are rate-limited per subscription so a dead source does not
+// flood the log every tick.
+func (s *SubscriptionScheduler) runHealthMonitor() {
+	if s.pool == nil || s.subManager == nil {
+		return
+	}
+	ticker := time.NewTicker(subscriptionHealthInterval)
+	defer ticker.Stop()
+
+	warned := make(map[string]time.Time)
+	for {
+		select {
+		case <-s.stopCh:
+			return
+		case <-ticker.C:
+			s.checkSubscriptionHealth(warned)
+		}
+	}
+}
+
+func (s *SubscriptionScheduler) checkSubscriptionHealth(warned map[string]time.Time) {
+	evaluator := s.pool.MakeHealthyAndEnabledEvaluator()
+	now := time.Now()
+	s.subManager.Range(func(id string, sub *subscription.Subscription) bool {
+		select {
+		case <-s.stopCh:
+			return false
+		default:
+		}
+		if sub == nil || !sub.Enabled() {
+			return true
+		}
+		health := s.pool.SummarizeSubscription(sub, evaluator, nil)
+		if health.NodeCount < subscriptionHealthMinNodes {
+			return true
+		}
+		rate := float64(health.HealthyCount) / float64(health.NodeCount)
+		if rate >= subscriptionHealthMinRate {
+			delete(warned, id)
+			return true
+		}
+		if last, ok := warned[id]; ok && now.Sub(last) < subscriptionHealthWarnWindow {
+			return true
+		}
+		warned[id] = now
+		log.Printf(
+			"[health] subscription %s (%s) healthy rate %.0f%%: healthy=%d total=%d circuit_open=%d",
+			sub.ID, sub.Name(), rate*100, health.HealthyCount, health.NodeCount, health.CircuitOpenCount,
+		)
+		return true
+	})
 }
 
 // ForceRefreshAll unconditionally updates ALL enabled subscriptions, regardless

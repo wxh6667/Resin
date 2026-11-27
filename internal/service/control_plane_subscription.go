@@ -9,6 +9,7 @@ import (
 
 	"github.com/google/uuid"
 
+	"github.com/Resinat/Resin/internal/config"
 	"github.com/Resinat/Resin/internal/model"
 	"github.com/Resinat/Resin/internal/node"
 	"github.com/Resinat/Resin/internal/state"
@@ -22,45 +23,43 @@ import (
 
 // SubscriptionResponse is the API response for a subscription.
 type SubscriptionResponse struct {
-	ID                      string `json:"id"`
-	Name                    string `json:"name"`
-	SourceType              string `json:"source_type"`
-	URL                     string `json:"url"`
-	Content                 string `json:"content"`
-	UpdateInterval          string `json:"update_interval"`
-	NodeCount               int    `json:"node_count"`
-	HealthyNodeCount        int    `json:"healthy_node_count"`
-	Ephemeral               bool   `json:"ephemeral"`
-	IncrementalAliveNodes   bool   `json:"incremental_alive_nodes"`
-	ChainProxy              bool   `json:"chain_proxy"`
-	ChainRelay              bool   `json:"chain_relay"`
-	EphemeralNodeEvictDelay string `json:"ephemeral_node_evict_delay"`
-	Enabled                 bool   `json:"enabled"`
-	CreatedAt               string `json:"created_at"`
-	LastChecked             string `json:"last_checked,omitempty"`
-	LastUpdated             string `json:"last_updated,omitempty"`
-	LastError               string `json:"last_error,omitempty"`
+	ID                      string  `json:"id"`
+	Name                    string  `json:"name"`
+	SourceType              string  `json:"source_type"`
+	URL                     string  `json:"url"`
+	Content                 string  `json:"content"`
+	UpdateInterval          string  `json:"update_interval"`
+	NodeCount               int     `json:"node_count"`
+	HealthyNodeCount        int     `json:"healthy_node_count"`
+	CircuitOpenCount        int     `json:"circuit_open_count"`
+	MeasuredNodeCount       int     `json:"measured_node_count"`
+	AvgLatencyMS            float64 `json:"avg_latency_ms"`
+	Ephemeral               bool    `json:"ephemeral"`
+	IncrementalAliveNodes   bool    `json:"incremental_alive_nodes"`
+	ChainProxy              bool    `json:"chain_proxy"`
+	ChainRelay              bool    `json:"chain_relay"`
+	EphemeralNodeEvictDelay string  `json:"ephemeral_node_evict_delay"`
+	Enabled                 bool    `json:"enabled"`
+	CreatedAt               string  `json:"created_at"`
+	LastChecked             string  `json:"last_checked,omitempty"`
+	LastUpdated             string  `json:"last_updated,omitempty"`
+	LastError               string  `json:"last_error,omitempty"`
 }
 
 func (s *ControlPlaneService) subToResponse(sub *subscription.Subscription) SubscriptionResponse {
 	chainProxy, chainRelay := sub.ChainConfig()
-	nodeCount := 0
-	healthyNodeCount := 0
-	var isHealthyAndEnabled func(*node.NodeEntry) bool
-	if sub.Enabled() && s != nil && s.Pool != nil {
-		isHealthyAndEnabled = s.Pool.MakeHealthyAndEnabledEvaluator()
-	}
-	if managed := sub.ManagedNodes(); managed != nil {
-		managed.RangeNodes(func(h node.Hash, n subscription.ManagedNode) bool {
-			if n.Evicted {
-				return true
-			}
-			nodeCount++
-			if isHealthyAndEnabled != nil {
-				entry, ok := s.Pool.GetEntry(h)
-				if ok && isHealthyAndEnabled(entry) {
-					healthyNodeCount++
-				}
+	var health topology.SubscriptionHealth
+	if s != nil && s.Pool != nil {
+		var isHealthyAndEnabled func(*node.NodeEntry) bool
+		if sub.Enabled() {
+			isHealthyAndEnabled = s.Pool.MakeHealthyAndEnabledEvaluator()
+		}
+		health = s.Pool.SummarizeSubscription(sub, isHealthyAndEnabled, s.latencyAuthorities())
+	} else if managed := sub.ManagedNodes(); managed != nil {
+		// Partially wired service (tests): count managed nodes only.
+		managed.RangeNodes(func(_ node.Hash, n subscription.ManagedNode) bool {
+			if !n.Evicted {
+				health.NodeCount++
 			}
 			return true
 		})
@@ -73,8 +72,11 @@ func (s *ControlPlaneService) subToResponse(sub *subscription.Subscription) Subs
 		URL:                     sub.URL(),
 		Content:                 sub.Content(),
 		UpdateInterval:          time.Duration(sub.UpdateIntervalNs()).String(),
-		NodeCount:               nodeCount,
-		HealthyNodeCount:        healthyNodeCount,
+		NodeCount:               health.NodeCount,
+		HealthyNodeCount:        health.HealthyCount,
+		CircuitOpenCount:        health.CircuitOpenCount,
+		MeasuredNodeCount:       health.MeasuredCount,
+		AvgLatencyMS:            health.AvgLatencyMS,
 		Ephemeral:               sub.Ephemeral(),
 		IncrementalAliveNodes:   sub.IncrementalAliveNodes(),
 		ChainProxy:              chainProxy,
@@ -91,6 +93,17 @@ func (s *ControlPlaneService) subToResponse(sub *subscription.Subscription) Subs
 	}
 	resp.LastError = sub.GetLastError()
 	return resp
+}
+
+// latencyAuthorities returns the currently configured authority domains, or
+// the built-in defaults when the runtime config is unavailable.
+func (s *ControlPlaneService) latencyAuthorities() []string {
+	if s != nil && s.RuntimeCfg != nil {
+		if cfg := s.RuntimeCfg.Load(); cfg != nil {
+			return cfg.LatencyAuthorities
+		}
+	}
+	return config.NewDefaultRuntimeConfig().LatencyAuthorities
 }
 
 // ListSubscriptions returns all subscriptions, optionally filtered by enabled.

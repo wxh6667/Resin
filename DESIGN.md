@@ -363,6 +363,7 @@ Resin 从订阅中获取节点配置。
 
 #### 订阅的更新
 后台有一个订阅更新服务，每 13～17 秒扫描所有订阅。如果未来 15 秒内，订阅将达到或者已达到 UpdateInterval 时间没有更新（对比 LastChecked）会进行更新。
+另有健康度监控每 10 分钟聚合一次启用订阅的节点健康情况（healthy/total、熔断数、平均延迟）；节点数 ≥20 且健康率 <20% 时输出告警日志，同一订阅每小时最多告警一次。
 无论更新下载成功还是失败，都会更新 LastChecked。
 如果更新下载失败，记录 LastError。现有节点保持不变。
 如果更新下载成功，更新 LastUpdated，并执行以下逻辑：
@@ -458,22 +459,35 @@ Resin 使用计数器熔断机制保护系统稳定性。
 * 目标：全局节点池所有节点。
 * 职责：定期刷新节点的出口 IP 与地区信息，确保路由策略（如同 IP 关联、地区过滤）的准确性。
 * 探测时机与调度策略：每隔 13～17 秒全局扫描一次。调度依据是 `LastEgressUpdateAttempt`：对未来 15 秒内将会或者已经超过 `MaxEgressTestInterval` 的节点进行探测。另外，新的节点加入全局节点池时，需要立即进行一次出口探测。
-* 探测动作：通过节点请求 `https://cloudflare.com/cdn-cgi/trace` (GET)。
+* 自适应复测：观察到节点出口 IP 发生变化后的 2 小时内，探测间隔缩短为 `max(5m, min(1h, MaxEgressTestInterval/2))`，用于跟踪频繁轮换出口的免费节点；该状态仅保存在内存中，重启后从常规间隔开始。
+* 探测动作：通过节点请求 `https://cloudflare.com/cdn-cgi/trace` (GET)，要求 2xx 且响应体不超过 256 KiB。
 * 结果处理：
     * 通过 `ApplyFeedback` 一次提交本次出站版本的网络结果、出口探测尝试和错误信息；无可用线路时不提交网络失败结果。
     * 请求成功时附带 Cloudflare 延迟，出口解析成功时附带 IP 和地区；失败仍记录出口探测尝试时间。
+    * 出口探测失败本身不视为节点健康失败（出口可能只是屏蔽了 Cloudflare，其他目标仍可用），只有携带明确线路归因的错误才提交失败结果，用于线路节点熔断。
 
 #### 主动延迟探测
 * 目标：全局节点池所有节点。
 * 职责：确保节点对关键域名的延迟数据保持鲜活。
 * 探测时机：以下情况，需要对一个节点进行主动延迟探测：
-	* `LastLatencyProbeAttempt` 已超过 `MaxLatencyTestInterval`
-	* `LastAuthorityLatencyProbeAttempt` 已超过 `MaxAuthorityLatencyTestInterval`
-* 调度策略：每隔 13～17 秒全局扫描一次，对未来 15 秒内将会或者已经满足探测时机的节点进行探测。
-* 探测动作：对全局配置的延迟探测站点发起 HTTP GET 请求，优先测量 **TLS Handshake** 耗时；若未产生 TLS 握手事件（如连接复用或明文 HTTP），回退为请求级 RTT（请求发起到首字节/请求完成）。
+	* `LastLatencyProbeAttempt` 已超过 `MaxLatencyTestInterval`：常规健康/延迟探测。
+	* `LastAuthorityLatencyProbeAttempt` 已超过 `MaxAuthorityLatencyTestInterval`：独立的权威域名轮询任务。
+* 调度策略：每隔 13～17 秒全局扫描一次，对未来 15 秒内将会或者已经满足探测时机的节点进行探测。常规探测与权威轮询是两个独立任务，可同时入队。
+* 常规探测动作：按 `latency_test_url` → `latency_fallback_urls` 的顺序发起 HTTP GET 请求，要求 2xx 且响应体不超过 256 KiB。任一目标成功即视为该次探测成功；全部目标失败才提交失败结论。优先测量 **TLS Handshake** 耗时；若未产生 TLS 握手事件（如连接复用或明文 HTTP），回退为请求级 RTT（请求发起到首字节/请求完成），仍无延迟样本时只记连通性成功。
+* 权威域名轮询：按 `latency_authorities` 顺序全局轮换目标；内置 gstatic/google/cloudflare/github 使用可靠路径（`generate_204`、`robots.txt`、`cdn-cgi/trace`），其他域名回退到 `https://<domain>/`。成功时记录该域名的延迟；失败只更新 `LastAuthorityLatencyProbeAttempt` 与错误，**不计入节点健康失败**，避免根路径 403/404 误杀节点或推迟常规探测。
+* 采样：`latency_probe_samples` 控制每次探测的采样数（默认 1，最大 5）。多次采样时固定使用首个成功的目标，取中位数写回 `LatencyTable`；成功样本数需达到多数（`n/2+1`）才判定探测成功。
 * 结果处理：
-    * 成功：通过 `ApplyFeedback` 提交本次出站版本的成功结果与延迟（`latency<=0` 时仅记录尝试，不写样本）。
-    * 失败：提交本次出站版本的错误与延迟尝试；除无可用线路外，附带失败结果，连续失败将导致节点熔断。
+    * 成功：通过 `ApplyFeedback` 提交本次出站版本的探测成功结果与延迟中位数（无可用延迟样本时仅记录尝试）。
+    * 失败：提交本次出站版本的错误与延迟尝试；除无可用线路外，附带失败结果，连续失败将导致节点熔断。权威轮询失败使用 `AuthorityOnly`，只推进权威尝试时间。
+
+#### 媒体解锁探测
+* 目标：配置了 `media_check=true` 时，全局节点池所有启用节点。
+* 职责：为节点生成媒体平台解锁标签，供 API/WebUI 展示与人工筛选，不参与健康、熔断或路由评分。
+* 平台：`openai`（GPT-XX）、`netflix`（NF-XX/NF）、`disney`（D+-XX）、`youtube`（YT-XX）、`claude`（CL-XX）、`tiktok`（TK-XX）、`spotify`（SP-XX）。
+* 调度：每隔 13～17 秒扫描，只处理未熔断、出站就绪的节点；`LastMediaProbeAttempt` 超过 `MaxMediaProbeInterval`（默认 12h）时入队。媒体标签只用于展示，因此不在节点导入时立即触发，也不探测熔断节点，避免大批死节点挤占健康探测；节点恢复后会在后续扫描中补齐。
+* 请求：通过节点出站发起 GET，响应体截断到 1 MiB；非 2xx 由检测器自行判断（例如 Netflix 403 表示封禁）。
+* 结果：只在至少一个平台拿到 HTTP 响应时发布新快照；全部网络失败时保留旧标签，仅推进尝试时间。快照保存在 `NodeEntry` 内存中，重启后由下一轮探测回填。
+* 优先级：媒体任务进入低优先级队列；健康探测繁忙时按约 5% 的出队配额推进，既不会被无限饿死，也不抢占健康探测。
 
 #### 主动探测的并发控制
 ProbeManager 采用 **双优先级队列 + 固定 worker 池** 的调度模型：
@@ -1125,7 +1139,12 @@ Resin 需要做实事与历史的统计数据，用于 Dashboard 展示。
   "max_latency_test_interval": "1h",
   "max_authority_latency_test_interval": "3h",
   "max_egress_test_interval": "24h",
+  "max_media_probe_interval": "12h",
+  "media_check": false,
+  "media_platforms": ["openai", "netflix", "youtube", "disney", "claude"],
   "latency_test_url": "https://www.gstatic.com/generate_204",
+  "latency_fallback_urls": [],
+  "latency_probe_samples": 1,
   "latency_authorities": ["gstatic.com", "google.com", "cloudflare.com", "github.com"],
   "p2c_latency_window": "10m",
   "latency_decay_window": "10m",
@@ -1152,7 +1171,12 @@ Resin 需要做实事与历史的统计数据，用于 Dashboard 展示。
   "max_latency_test_interval": "1h",
   "max_authority_latency_test_interval": "3h",
   "max_egress_test_interval": "24h",
+  "max_media_probe_interval": "12h",
+  "media_check": false,
+  "media_platforms": ["openai", "netflix", "youtube", "disney", "claude"],
   "latency_test_url": "https://www.gstatic.com/generate_204",
+  "latency_fallback_urls": [],
+  "latency_probe_samples": 1,
   "latency_authorities": ["gstatic.com", "google.com", "cloudflare.com", "github.com"],
   "p2c_latency_window": "10m",
   "latency_decay_window": "10m",
@@ -1192,7 +1216,10 @@ Body（partial patch 示例）：
 关键校验（最小集）：
 
 * duration 字段必须可解析。
-* `latency_test_url` 必须是 `http/https` 绝对 URL。
+* `latency_test_url` 与 `latency_fallback_urls` 中的每一项都必须是 `http/https` 绝对 URL。
+* `latency_probe_samples` 必须在 1～5 之间。
+* `max_media_probe_interval` 必须 >= 30s。
+* `media_platforms` 仅接受 `openai|netflix|disney|youtube|claude|tiktok|spotify`，自动去重并转小写。
 
 错误码映射（最小集）：
 
@@ -1437,6 +1464,9 @@ API 阻塞到重建完成为止。
   "update_interval": "5m",
   "node_count": 1200,
   "healthy_node_count": 980,
+  "circuit_open_count": 220,
+  "measured_node_count": 1150,
+  "avg_latency_ms": 143.2,
   "ephemeral": false,
   "chain_proxy": false,
   "chain_relay": false,
@@ -1450,6 +1480,7 @@ API 阻塞到重建完成为止。
 ```
 
 `healthy_node_count` 规则：所属订阅启用，节点当前模式的出站就绪且未熔断。
+`circuit_open_count`：所属订阅引用且当前熔断的节点数。`measured_node_count`：至少有一条延迟记录的节点数。`avg_latency_ms`：有权威域名延迟数据的节点平均值，未知时为 0。
 
 * `source_type=remote`：`url` 非空，`content` 为空字符串。
 * `source_type=local`：`content` 非空，`url` 为空字符串。
@@ -1493,7 +1524,7 @@ Body：
 
 * 必填字段：`name`，以及按 `source_type` 决定的源字段（`remote` 需要 `url`，`local` 需要 `content`）。
 * 可选字段：`source_type`、`url`、`content`、`update_interval`、`enabled`、`ephemeral`、`ephemeral_node_evict_delay`、`chain_proxy`、`chain_relay`
-* 不可传字段：`id`、`node_count`、`healthy_node_count`、`created_at`、`last_checked`、`last_updated`、`last_error`
+* 不可传字段：`id`、`node_count`、`healthy_node_count`、`circuit_open_count`、`measured_node_count`、`avg_latency_ms`、`created_at`、`last_checked`、`last_updated`、`last_error`
 * 默认值：`update_interval="5m"`、`enabled=true`、`ephemeral=false`、`ephemeral_node_evict_delay="72h"`、`chain_proxy=false`、`chain_relay=false`
 
 关键校验（最小集）：
@@ -1533,7 +1564,7 @@ Body（partial patch 示例）：
 
 * 必填字段：无
 * 可改字段：`name`、`url`、`content`、`update_interval`、`enabled`、`ephemeral`、`ephemeral_node_evict_delay`、`chain_proxy`、`chain_relay`
-* 不可改字段：`id`、`source_type`、`node_count`、`healthy_node_count`、`created_at`、`last_checked`、`last_updated`、`last_error`
+* 不可改字段：`id`、`source_type`、`node_count`、`healthy_node_count`、`circuit_open_count`、`measured_node_count`、`avg_latency_ms`、`created_at`、`last_checked`、`last_updated`、`last_error`
 
 关键校验：与“创建订阅”一致。
 
@@ -1705,6 +1736,11 @@ Body：
   "last_authority_latency_probe_attempt": "2026-02-10T12:21:00Z",
   "last_egress_update_attempt": "2026-02-10T12:20:00Z",
   "reference_latency_ms": 123.4,
+  "media_tags": {
+    "openai": "GPT-US",
+    "netflix": "NF-JP"
+  },
+  "media_updated_at": "2026-02-10T12:25:00Z",
   "tags": [
     {
       "subscription_id": "uuid1",

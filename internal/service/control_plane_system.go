@@ -11,6 +11,7 @@ import (
 
 	"github.com/Resinat/Resin/internal/config"
 	"github.com/Resinat/Resin/internal/geoip"
+	"github.com/Resinat/Resin/internal/media"
 	"github.com/Resinat/Resin/internal/netutil"
 	"github.com/Resinat/Resin/internal/probe"
 	"github.com/Resinat/Resin/internal/proxy"
@@ -85,7 +86,12 @@ var runtimeConfigAllowedFields = map[string]bool{
 	"max_latency_test_interval":                true,
 	"max_authority_latency_test_interval":      true,
 	"max_egress_test_interval":                 true,
+	"max_media_probe_interval":                 true,
+	"media_check":                              true,
+	"media_platforms":                          true,
 	"latency_test_url":                         true,
+	"latency_fallback_urls":                    true,
+	"latency_probe_samples":                    true,
 	"latency_authorities":                      true,
 	"p2c_latency_window":                       true,
 	"latency_decay_window":                     true,
@@ -150,7 +156,11 @@ func copyRuntimeConfig(cfg *config.RuntimeConfig) *config.RuntimeConfig {
 		return config.NewDefaultRuntimeConfig()
 	}
 	out := *cfg
-	out.LatencyAuthorities = append([]string(nil), cfg.LatencyAuthorities...)
+	// Use an empty (non-nil) base slice so an intentionally empty list keeps
+	// serializing as [] instead of null after a PATCH.
+	out.LatencyAuthorities = append([]string{}, cfg.LatencyAuthorities...)
+	out.LatencyFallbackURLs = append([]string{}, cfg.LatencyFallbackURLs...)
+	out.MediaPlatforms = append([]string{}, cfg.MediaPlatforms...)
 	return &out
 }
 
@@ -204,7 +214,25 @@ func validateRuntimeConfig(cfg *config.RuntimeConfig) *ServiceError {
 	if verr != nil {
 		return verr
 	}
+	cfg.LatencyTestURL = latencyURL
 	latencyDomain := strings.ToLower(netutil.ExtractDomain(u.Host))
+
+	if cfg.LatencyProbeSamples < 1 || cfg.LatencyProbeSamples > config.MaxLatencyProbeSamples {
+		return invalidArg(fmt.Sprintf("latency_probe_samples: must be between 1 and %d", config.MaxLatencyProbeSamples))
+	}
+	for i := range cfg.LatencyFallbackURLs {
+		field := fmt.Sprintf("latency_fallback_urls[%d]", i)
+		raw := strings.TrimSpace(cfg.LatencyFallbackURLs[i])
+		if raw == "" {
+			return invalidArg(field + ": must not be empty")
+		}
+		fallbackURL, verr := parseHTTPAbsoluteURL(field, raw)
+		if verr != nil {
+			return verr
+		}
+		cfg.LatencyFallbackURLs[i] = raw
+		ensureLatencyAuthority(cfg, strings.ToLower(netutil.ExtractDomain(fallbackURL.Host)))
+	}
 	if cfg.MaxConsecutiveFailures < 0 {
 		return invalidArg("max_consecutive_failures: must be non-negative")
 	}
@@ -235,6 +263,32 @@ func validateRuntimeConfig(cfg *config.RuntimeConfig) *ServiceError {
 	if time.Duration(cfg.MaxEgressTestInterval) < minProbeInterval {
 		return invalidArg("max_egress_test_interval: must be >= 30s")
 	}
+	if time.Duration(cfg.MaxMediaProbeInterval) < minProbeInterval {
+		return invalidArg("max_media_probe_interval: must be >= 30s")
+	}
+	if len(cfg.MediaPlatforms) > 0 {
+		supported := make(map[string]bool)
+		for _, platform := range media.Platforms() {
+			supported[platform] = true
+		}
+		seen := make(map[string]bool, len(cfg.MediaPlatforms))
+		cleaned := make([]string, 0, len(cfg.MediaPlatforms))
+		for i, raw := range cfg.MediaPlatforms {
+			platform := strings.ToLower(strings.TrimSpace(raw))
+			if platform == "" {
+				return invalidArg(fmt.Sprintf("media_platforms[%d]: must not be empty", i))
+			}
+			if !supported[platform] {
+				return invalidArg(fmt.Sprintf("media_platforms[%d]: unsupported platform %q", i, raw))
+			}
+			if seen[platform] {
+				continue
+			}
+			seen[platform] = true
+			cleaned = append(cleaned, platform)
+		}
+		cfg.MediaPlatforms = cleaned
+	}
 	if cfg.P2CLatencyWindow < 0 {
 		return invalidArg("p2c_latency_window: must be non-negative")
 	}
@@ -246,19 +300,20 @@ func validateRuntimeConfig(cfg *config.RuntimeConfig) *ServiceError {
 		return invalidArg("cache_flush_interval: must be >= 5s")
 	}
 
-	// LatencyTestURL domain must be in LatencyAuthorities.
-	// If absent, append it instead of returning an error.
-	if latencyDomain != "" {
-		found := false
-		for _, authority := range cfg.LatencyAuthorities {
-			if strings.EqualFold(strings.TrimSpace(authority), latencyDomain) {
-				found = true
-				break
-			}
-		}
-		if !found {
-			cfg.LatencyAuthorities = append(cfg.LatencyAuthorities, latencyDomain)
+	// Probe target domains must be in LatencyAuthorities.
+	// If absent, append them instead of returning an error.
+	ensureLatencyAuthority(cfg, latencyDomain)
+	return nil
+}
+
+func ensureLatencyAuthority(cfg *config.RuntimeConfig, domain string) {
+	if domain == "" {
+		return
+	}
+	for _, authority := range cfg.LatencyAuthorities {
+		if strings.EqualFold(strings.TrimSpace(authority), domain) {
+			return
 		}
 	}
-	return nil
+	cfg.LatencyAuthorities = append(cfg.LatencyAuthorities, domain)
 }

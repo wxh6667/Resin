@@ -113,3 +113,36 @@ func TestRuntimeConfig_JSONFieldNames(t *testing.T) {
 		}
 	}
 }
+
+func TestRuntimeConfig_NormalizeFillsNewFields(t *testing.T) {
+	// Simulate a config persisted before latency_fallback_urls and
+	// latency_probe_samples existed.
+	cfg := &RuntimeConfig{}
+	cfg.Normalize()
+	if cfg.LatencyProbeSamples != 1 {
+		t.Fatalf("latency_probe_samples: got %d, want 1", cfg.LatencyProbeSamples)
+	}
+	if cfg.LatencyFallbackURLs == nil {
+		t.Fatal("latency_fallback_urls should be normalized to an empty slice")
+	}
+
+	cfg.LatencyProbeSamples = MaxLatencyProbeSamples + 1
+	cfg.Normalize()
+	if cfg.LatencyProbeSamples != MaxLatencyProbeSamples {
+		t.Fatalf("latency_probe_samples clamp: got %d, want %d", cfg.LatencyProbeSamples, MaxLatencyProbeSamples)
+	}
+}
+
+func TestRuntimeConfig_NormalizeMediaDefaults(t *testing.T) {
+	cfg := &RuntimeConfig{}
+	cfg.Normalize()
+	if time.Duration(cfg.MaxMediaProbeInterval) != 12*time.Hour {
+		t.Fatalf("max_media_probe_interval: got %v, want 12h", time.Duration(cfg.MaxMediaProbeInterval))
+	}
+	if len(cfg.MediaPlatforms) == 0 {
+		t.Fatal("media_platforms should be normalized to the default list")
+	}
+	if cfg.MediaCheck {
+		t.Fatal("media_check should default to false")
+	}
+}

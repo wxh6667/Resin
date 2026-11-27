@@ -576,6 +576,32 @@ export function NodesPage() {
       },
     }),
     col.display({
+      id: "media",
+      header: t("媒体"),
+      cell: (info) => {
+        const tags = info.row.original.media_tags;
+        if (!tags) {
+          return "-";
+        }
+        const values = Object.keys(tags)
+          .sort()
+          .map((platform) => tags[platform])
+          .filter(Boolean);
+        if (!values.length) {
+          return "-";
+        }
+        const text = values.join(" / ");
+        return (
+          <div
+            style={{ maxWidth: "160px", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}
+            title={text}
+          >
+            {text}
+          </div>
+        );
+      },
+    }),
+    col.display({
       id: "asn",
       header: t("ASN"),
       cell: (info) => {
@@ -997,6 +1023,29 @@ export function NodesPage() {
                     ))}
                   </div>
                 )}
+              </section>
+
+              <section className="platform-drawer-section">
+                <div className="platform-drawer-section-head">
+                  <h4>{t("媒体解锁")}</h4>
+                </div>
+                {!detailNode.media_tags || Object.keys(detailNode.media_tags).length === 0 ? (
+                  <p className="muted">
+                    {detailNode.media_updated_at ? t("未解锁任何已检测平台") : t("尚未检测")}
+                  </p>
+                ) : (
+                  <div className="tag-list">
+                    {Object.entries(detailNode.media_tags).map(([platform, tag]) => (
+                      <div key={platform} className="tag-item">
+                        <p>{tag}</p>
+                        <span>{platform}</span>
+                      </div>
+                    ))}
+                  </div>
+                )}
+                {detailNode.media_updated_at ? (
+                  <p className="muted">{t("检测时间：{{time}}", { time: formatDateTime(detailNode.media_updated_at) })}</p>
+                ) : null}
               </section>
 
               <section className="platform-drawer-section platform-ops-section">

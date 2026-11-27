@@ -91,9 +91,13 @@ func (p *GlobalNodePool) applyFeedback(hash node.Hash, version uint64, f node.Fe
 		}
 		if f.Target != "" {
 			now := time.Now().UnixNano()
-			e.LastLatencyProbeAttempt.Store(now)
-			if authority {
+			if f.AuthorityOnly {
 				e.LastAuthorityLatencyProbeAttempt.Store(now)
+			} else {
+				e.LastLatencyProbeAttempt.Store(now)
+				if authority || f.Authority {
+					e.LastAuthorityLatencyProbeAttempt.Store(now)
+				}
 			}
 			dynamic = true
 			if f.Latency != nil && *f.Latency > 0 && e.LatencyTable != nil {
@@ -113,6 +117,9 @@ func (p *GlobalNodePool) applyFeedback(hash node.Hash, version uint64, f node.Fe
 			e.LastEgressUpdateAttempt.Store(now)
 			dynamic = true
 			if f.IP != nil {
+				if oldIP.IsValid() && oldIP != *f.IP {
+					e.NoteEgressChange(time.Unix(0, now))
+				}
 				e.SetEgressIP(*f.IP)
 				e.LastEgressUpdate.Store(now)
 			}

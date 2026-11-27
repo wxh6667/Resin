@@ -53,12 +53,21 @@ type NodeEntry struct {
 	egressASNOrg      atomic.Pointer[string]     // ASN org name; nil when unknown
 	egressIsHosting   atomic.Bool                // true when the egress ASN is a known hosting/cloud provider
 	LastEgressUpdate  atomic.Int64               // unix-nano of last successful egress-IP sample
+	// egressLastChangeNs is the unix-nano time the observed egress IP last
+	// changed. Runtime-only: after a restart the churn backoff starts fresh.
+	egressLastChangeNs atomic.Int64
 	// Probe-attempt timestamps (unix-nano). These are updated regardless of
 	// probe success/failure, and are used by probe schedulers.
 	LastLatencyProbeAttempt          atomic.Int64
 	LastAuthorityLatencyProbeAttempt atomic.Int64
 	LastEgressUpdateAttempt          atomic.Int64
+	LastMediaProbeAttempt            atomic.Int64
 	LatencyTable                     *LatencyTable // per-domain latency stats; nil if not initialized
+
+	// mediaInfo holds the last media-unlock labels. It is runtime-only; a
+	// restart refills it on the next media probe. Published values are
+	// immutable.
+	mediaInfo atomic.Pointer[MediaInfo]
 
 	// Outbound instance for this node.
 	Outbound atomic.Pointer[adapter.Outbound]
@@ -271,6 +280,43 @@ func (e *NodeEntry) IsHealthy() bool {
 	return !e.IsCircuitOpen() && e.HasOutbound()
 }
 
+// MediaInfo is the last media-unlock snapshot for a node.
+type MediaInfo struct {
+	Tags      map[string]string // platform -> tag; empty tag means locked
+	UpdatedAt time.Time
+}
+
+// GetMediaInfo returns the published media snapshot.
+func (e *NodeEntry) GetMediaInfo() (MediaInfo, bool) {
+	ptr := e.mediaInfo.Load()
+	if ptr == nil {
+		return MediaInfo{}, false
+	}
+	return *ptr, true
+}
+
+// GetMediaTags returns a copy of the platform tags, or nil when never probed.
+func (e *NodeEntry) GetMediaTags() map[string]string {
+	ptr := e.mediaInfo.Load()
+	if ptr == nil || len(ptr.Tags) == 0 {
+		return nil
+	}
+	out := make(map[string]string, len(ptr.Tags))
+	for platform, tag := range ptr.Tags {
+		out[platform] = tag
+	}
+	return out
+}
+
+// SetMediaTags publishes a new media snapshot. tags must not be mutated
+// afterwards; the stored map is shared with readers until the next publish.
+func (e *NodeEntry) SetMediaTags(tags map[string]string, at time.Time) {
+	if tags == nil {
+		tags = map[string]string{}
+	}
+	e.mediaInfo.Store(&MediaInfo{Tags: tags, UpdatedAt: at})
+}
+
 // GetEgressIP returns the node's egress IP, or the zero Addr if unknown.
 func (e *NodeEntry) GetEgressIP() netip.Addr {
 	ptr := e.egressIP.Load()
@@ -283,6 +329,24 @@ func (e *NodeEntry) GetEgressIP() netip.Addr {
 // SetEgressIP stores the node's egress IP.
 func (e *NodeEntry) SetEgressIP(ip netip.Addr) {
 	e.egressIP.Store(&ip)
+}
+
+// NoteEgressChange records when the observed egress IP changed. The value is
+// runtime-only and is used to shorten the next egress probe interval.
+func (e *NodeEntry) NoteEgressChange(at time.Time) {
+	e.egressLastChangeNs.Store(at.UnixNano())
+}
+
+// EgressChangedWithin reports whether the egress IP changed within window.
+func (e *NodeEntry) EgressChangedWithin(now time.Time, window time.Duration) bool {
+	if window <= 0 {
+		return false
+	}
+	last := e.egressLastChangeNs.Load()
+	if last <= 0 {
+		return false
+	}
+	return now.Sub(time.Unix(0, last)) < window
 }
 
 // GetEgressRegion returns the node's stored region from probe metadata,

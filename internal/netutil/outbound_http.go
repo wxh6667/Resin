@@ -30,6 +30,15 @@ const (
 type OutboundHTTPOptions struct {
 	// RequireStatusOK enforces HTTP 200 status; otherwise any status is accepted.
 	RequireStatusOK bool
+	// Require2xx enforces a 2xx status; any other status is an error. It is
+	// intended for probes, whose targets answer 204/200.
+	Require2xx bool
+	// MaxBodyBytes caps the response body; <=0 means unlimited. Probe callers
+	// set a small cap so an untrusted node cannot stream an unbounded body.
+	MaxBodyBytes int64
+	// TruncateBody returns the first MaxBodyBytes instead of failing when the
+	// body is larger. Media checks only need a prefix of landing pages.
+	TruncateBody bool
 	// UserAgent overrides the request User-Agent when non-empty.
 	UserAgent string
 	// OnConnLifecycle is called with open/close lifecycle events to track connection
@@ -40,9 +49,10 @@ type OutboundHTTPOptions struct {
 
 // OutboundHTTPResult retains the actual connection's relay on success and failure.
 type OutboundHTTPResult struct {
-	Body    []byte
-	Latency time.Duration
-	Relay   node.RelayInfo
+	Body       []byte
+	StatusCode int
+	Latency    time.Duration
+	Relay      node.RelayInfo
 }
 
 // HTTPGetViaOutbound executes an HTTP GET through the provided outbound.
@@ -118,18 +128,43 @@ func HTTPGetViaOutbound(
 		return result, err
 	}
 	defer resp.Body.Close()
+	result.StatusCode = resp.StatusCode
 
 	if opts.RequireStatusOK && resp.StatusCode != http.StatusOK {
 		return result, fmt.Errorf("outbound fetch: unexpected status %d from %s", resp.StatusCode, url)
 	}
+	if opts.Require2xx && (resp.StatusCode < 200 || resp.StatusCode >= 300) {
+		return result, fmt.Errorf("outbound fetch: unexpected status %d from %s", resp.StatusCode, url)
+	}
 
-	body, err := io.ReadAll(resp.Body)
+	body, err := readBodyLimited(resp.Body, opts.MaxBodyBytes, opts.TruncateBody)
 	if err != nil {
-		return result, err
+		return result, fmt.Errorf("outbound fetch: read body from %s: %w", url, err)
 	}
 
 	result.Body = body
 	return result, nil
+}
+
+// readBodyLimited reads at most maxBytes from r. When the body exceeds the cap,
+// it fails unless truncate is set, in which case it returns the prefix. Strict
+// callers (probes) treat an oversized body as invalid; media checks only need a
+// prefix of a landing page.
+func readBodyLimited(r io.Reader, maxBytes int64, truncate bool) ([]byte, error) {
+	if maxBytes <= 0 {
+		return io.ReadAll(r)
+	}
+	body, err := io.ReadAll(io.LimitReader(r, maxBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(body)) > maxBytes {
+		if truncate {
+			return body[:maxBytes], nil
+		}
+		return nil, fmt.Errorf("response body exceeds %d bytes", maxBytes)
+	}
+	return body, nil
 }
 
 // connCloseHook wraps a net.Conn and calls onClose exactly once on Close.

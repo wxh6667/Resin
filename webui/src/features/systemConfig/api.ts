@@ -14,7 +14,12 @@ const DEFAULT_CONFIG: RuntimeConfig = {
   max_latency_test_interval: "",
   max_authority_latency_test_interval: "",
   max_egress_test_interval: "",
+  max_media_probe_interval: "",
+  media_check: false,
+  media_platforms: [],
   latency_test_url: "",
+  latency_fallback_urls: [],
+  latency_probe_samples: 1,
   latency_authorities: [],
   p2c_latency_window: "",
   latency_decay_window: "",
@@ -68,7 +73,16 @@ function normalizeRuntimeConfig(raw: Partial<RuntimeConfig> | null | undefined):
       DEFAULT_CONFIG.max_authority_latency_test_interval,
     ),
     max_egress_test_interval: asString(raw.max_egress_test_interval, DEFAULT_CONFIG.max_egress_test_interval),
+    max_media_probe_interval: asString(raw.max_media_probe_interval, DEFAULT_CONFIG.max_media_probe_interval),
+    media_check: Boolean(raw.media_check),
+    media_platforms: Array.isArray(raw.media_platforms)
+      ? raw.media_platforms.filter((item): item is string => typeof item === "string")
+      : DEFAULT_CONFIG.media_platforms,
     latency_test_url: asString(raw.latency_test_url, DEFAULT_CONFIG.latency_test_url),
+    latency_fallback_urls: Array.isArray(raw.latency_fallback_urls)
+      ? raw.latency_fallback_urls.filter((item): item is string => typeof item === "string")
+      : DEFAULT_CONFIG.latency_fallback_urls,
+    latency_probe_samples: asNumber(raw.latency_probe_samples, DEFAULT_CONFIG.latency_probe_samples),
     latency_authorities: Array.isArray(raw.latency_authorities)
       ? raw.latency_authorities.filter((item): item is string => typeof item === "string")
       : DEFAULT_CONFIG.latency_authorities,

@@ -1,6 +1,7 @@
 package service
 
 import (
+	"bytes"
 	"encoding/json"
 	"path/filepath"
 	"reflect"
@@ -425,5 +426,111 @@ func TestPatchRuntimeConfig_LatencyTestURLAutoAddsAuthority(t *testing.T) {
 	}
 	if !found {
 		t.Fatalf("expected gstatic.com to be auto-added, got %v", updated.LatencyAuthorities)
+	}
+}
+
+func TestPatchRuntimeConfig_LatencyFallbacksAndSamples(t *testing.T) {
+	h := newPatchHarness(t)
+
+	body := []byte(`{"latency_fallback_urls":["https://probe.example/ping"],"latency_probe_samples":3}`)
+	updated, err := h.cp.PatchRuntimeConfig(body)
+	if err != nil {
+		t.Fatalf("PatchRuntimeConfig: %v", err)
+	}
+	if got := updated.LatencyProbeSamples; got != 3 {
+		t.Fatalf("latency_probe_samples: got %d, want 3", got)
+	}
+	if len(updated.LatencyFallbackURLs) != 1 || updated.LatencyFallbackURLs[0] != "https://probe.example/ping" {
+		t.Fatalf("latency_fallback_urls: got %#v", updated.LatencyFallbackURLs)
+	}
+	found := false
+	for _, authority := range updated.LatencyAuthorities {
+		if authority == "probe.example" {
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Fatalf("probe.example should be appended to latency_authorities: %#v", updated.LatencyAuthorities)
+	}
+
+	persisted, _, err := h.engine.GetSystemConfig()
+	if err != nil {
+		t.Fatalf("GetSystemConfig: %v", err)
+	}
+	if persisted.LatencyProbeSamples != 3 || len(persisted.LatencyFallbackURLs) != 1 {
+		t.Fatalf("persisted config lost new fields: %+v", persisted)
+	}
+}
+
+func TestPatchRuntimeConfig_RejectsInvalidProbeSamplesAndFallbacks(t *testing.T) {
+	h := newPatchHarness(t)
+
+	for _, body := range []string{
+		`{"latency_probe_samples":0}`,
+		`{"latency_probe_samples":6}`,
+		`{"latency_fallback_urls":["not a url"]}`,
+		`{"latency_fallback_urls":[""]}`,
+	} {
+		if _, err := h.cp.PatchRuntimeConfig([]byte(body)); err == nil {
+			t.Fatalf("expected validation error for %s", body)
+		}
+	}
+}
+
+func TestPatchRuntimeConfig_MediaFields(t *testing.T) {
+	h := newPatchHarness(t)
+
+	body := []byte(`{"media_check":true,"media_platforms":["Netflix","openai","netflix","youtube"],"max_media_probe_interval":"6h"}`)
+	updated, err := h.cp.PatchRuntimeConfig(body)
+	if err != nil {
+		t.Fatalf("PatchRuntimeConfig: %v", err)
+	}
+	if !updated.MediaCheck {
+		t.Fatal("media_check should be true")
+	}
+	if time.Duration(updated.MaxMediaProbeInterval) != 6*time.Hour {
+		t.Fatalf("max_media_probe_interval: got %v, want 6h", time.Duration(updated.MaxMediaProbeInterval))
+	}
+	want := []string{"netflix", "openai", "youtube"}
+	if len(updated.MediaPlatforms) != len(want) {
+		t.Fatalf("media_platforms: got %#v, want %#v", updated.MediaPlatforms, want)
+	}
+	for i := range want {
+		if updated.MediaPlatforms[i] != want[i] {
+			t.Fatalf("media_platforms[%d]: got %q, want %q", i, updated.MediaPlatforms[i], want[i])
+		}
+	}
+}
+
+func TestPatchRuntimeConfig_RejectsInvalidMediaFields(t *testing.T) {
+	h := newPatchHarness(t)
+
+	for _, body := range []string{
+		`{"media_platforms":["hulu"]}`,
+		`{"media_platforms":[""]}`,
+		`{"max_media_probe_interval":"10s"}`,
+	} {
+		if _, err := h.cp.PatchRuntimeConfig([]byte(body)); err == nil {
+			t.Fatalf("expected validation error for %s", body)
+		}
+	}
+}
+
+func TestPatchRuntimeConfig_PreservesEmptyArrays(t *testing.T) {
+	h := newPatchHarness(t)
+	updated, err := h.cp.PatchRuntimeConfig([]byte(`{"media_check":true}`))
+	if err != nil {
+		t.Fatalf("PatchRuntimeConfig: %v", err)
+	}
+	if updated.LatencyFallbackURLs == nil {
+		t.Fatal("latency_fallback_urls should stay an empty slice, not nil")
+	}
+	data, err := json.Marshal(updated)
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	if !bytes.Contains(data, []byte(`"latency_fallback_urls":[]`)) {
+		t.Fatalf("empty fallback list should serialize as []: %s", data)
 	}
 }

@@ -640,6 +640,29 @@ export function SubscriptionPage() {
         },
       }),
       col.display({
+        id: "health",
+        header: t("健康度"),
+        cell: (info) => {
+          const s = info.row.original;
+          if (s.node_count === 0) {
+            return "—";
+          }
+          const rate = s.healthy_node_count / s.node_count;
+          const variant: "danger" | "warning" | "success" =
+            rate < 0.2 ? "danger" : rate < 0.5 ? "warning" : "success";
+          const title = t("平均延迟 {{latency}}，已测节点 {{measured}}，熔断 {{circuit}}", {
+            latency: s.avg_latency_ms > 0 ? `${Math.round(s.avg_latency_ms)}ms` : t("未知"),
+            measured: s.measured_node_count,
+            circuit: s.circuit_open_count,
+          });
+          return (
+            <Badge variant={variant} title={title}>
+              {Math.round(rate * 100)}%
+            </Badge>
+          );
+        },
+      }),
+      col.display({
         id: "status",
         header: t("刷新状态"),
         cell: (info) => {

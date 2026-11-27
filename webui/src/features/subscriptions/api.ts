@@ -8,12 +8,18 @@ import type {
 
 const basePath = "/api/v1/subscriptions";
 
-type ApiSubscription = Omit<Subscription, "last_checked" | "last_updated" | "last_error"> & {
+type ApiSubscription = Omit<
+  Subscription,
+  "last_checked" | "last_updated" | "last_error" | "circuit_open_count" | "measured_node_count" | "avg_latency_ms"
+> & {
   source_type?: "remote" | "local";
   content?: string;
   last_checked?: string | null;
   last_updated?: string | null;
   last_error?: string | null;
+  circuit_open_count?: number;
+  measured_node_count?: number;
+  avg_latency_ms?: number;
 };
 
 function normalizeSubscription(raw: ApiSubscription): Subscription {
@@ -24,6 +30,9 @@ function normalizeSubscription(raw: ApiSubscription): Subscription {
     last_checked: raw.last_checked || "",
     last_updated: raw.last_updated || "",
     last_error: raw.last_error || "",
+    circuit_open_count: raw.circuit_open_count ?? 0,
+    measured_node_count: raw.measured_node_count ?? 0,
+    avg_latency_ms: raw.avg_latency_ms ?? 0,
   };
 }
 

@@ -45,7 +45,14 @@ type topologyRuntime struct {
 	verifiedUploader *verified.Uploader
 }
 
-const downloadUserAgent = "clash.meta"
+const (
+	downloadUserAgent = "clash.meta"
+	// probeMaxBodyBytes bounds probe response bodies; trace/204 responses are
+	// tiny, so a node streaming more than this is treated as a failed probe.
+	probeMaxBodyBytes = 256 << 10
+	// mediaMaxBodyBytes bounds media landing pages/trace bodies.
+	mediaMaxBodyBytes = 1 << 20
+)
 
 func main() {
 	if err := run(); err != nil {
@@ -87,6 +94,8 @@ func loadRuntimeConfig(engine *state.StateEngine) *config.RuntimeConfig {
 		log.Println("No persisted runtime config found, using defaults")
 		return config.NewDefaultRuntimeConfig()
 	}
+	// Fill defaults for fields added after this config was persisted.
+	runtimeCfg.Normalize()
 	log.Printf("Loaded persisted runtime config (version %d)", ver)
 	return runtimeCfg
 }
@@ -275,7 +284,8 @@ func newTopologyRuntime(
 				return netutil.OutboundHTTPResult{}, outbound.ErrOutboundNotReady
 			}
 			return netutil.HTTPGetViaOutbound(ctx, *outboundPtr, url, netutil.OutboundHTTPOptions{
-				RequireStatusOK: false,
+				Require2xx:   true,
+				MaxBodyBytes: probeMaxBodyBytes,
 				OnConnLifecycle: func(op netutil.ConnLifecycleOp) {
 					if onProbeConnLifecycle != nil {
 						onProbeConnLifecycle(op)
@@ -295,8 +305,40 @@ func newTopologyRuntime(
 		LatencyTestURL: func() string {
 			return runtimeConfigSnapshot(runtimeCfg).LatencyTestURL
 		},
+		LatencyFallbackURLs: func() []string {
+			return runtimeConfigSnapshot(runtimeCfg).LatencyFallbackURLs
+		},
+		LatencyProbeSamples: func() int {
+			return runtimeConfigSnapshot(runtimeCfg).LatencyProbeSamples
+		},
 		LatencyAuthorities: func() []string {
 			return runtimeConfigSnapshot(runtimeCfg).LatencyAuthorities
+		},
+		MediaCheck: func() bool {
+			return runtimeConfigSnapshot(runtimeCfg).MediaCheck
+		},
+		MediaPlatforms: func() []string {
+			return runtimeConfigSnapshot(runtimeCfg).MediaPlatforms
+		},
+		MaxMediaProbeInterval: func() time.Duration {
+			return time.Duration(runtimeConfigSnapshot(runtimeCfg).MaxMediaProbeInterval)
+		},
+		MediaFetcher: func(hash node.Hash, url, userAgent string) (netutil.OutboundHTTPResult, error) {
+			ctx, cancel := context.WithTimeout(context.Background(), envCfg.ProbeTimeout)
+			defer cancel()
+			entry, ok := pool.GetEntry(hash)
+			if !ok {
+				return netutil.OutboundHTTPResult{}, fmt.Errorf("node not found")
+			}
+			outboundPtr := entry.Outbound.Load()
+			if outboundPtr == nil {
+				return netutil.OutboundHTTPResult{}, outbound.ErrOutboundNotReady
+			}
+			return netutil.HTTPGetViaOutbound(ctx, *outboundPtr, url, netutil.OutboundHTTPOptions{
+				MaxBodyBytes: mediaMaxBodyBytes,
+				TruncateBody: true,
+				UserAgent:    userAgent,
+			})
 		},
 	})
 
@@ -305,6 +347,8 @@ func newTopologyRuntime(
 		outboundMgr.EnsureNodeOutbound(hash)
 		// No NotifyNodeDirty here — AddNodeFromSub already notifies all platforms.
 		probeMgr.TriggerImmediateEgressProbe(hash)
+		// Media labels are cosmetic: let the periodic media scan schedule them
+		// so a large subscription import cannot crowd out health probes.
 	})
 	pool.SetOnNodeModeChanged(func(hash node.Hash) {
 		probeMgr.TriggerImmediateEgressProbe(hash)

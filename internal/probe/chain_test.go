@@ -24,7 +24,7 @@ func TestUnavailableRelayDoesNotCountAsNodeFailure(t *testing.T) {
 	m := NewProbeManager(ProbeConfig{Pool: pool, Fetcher: func(node.Hash, string) (netutil.OutboundHTTPResult, error) {
 		return netutil.OutboundHTTPResult{}, fmt.Errorf("dial: %w", routing.ErrNoAvailableRelay)
 	}})
-	if err := m.performLatencyProbe(hash, "https://speed.example"); !errors.Is(err, routing.ErrNoAvailableRelay) {
+	if _, err := m.performLatencyProbe(hash, []string{"https://speed.example"}); !errors.Is(err, routing.ErrNoAvailableRelay) {
 		t.Fatal(err)
 	}
 	_, _, _ = m.performEgressProbe(hash)
@@ -58,7 +58,7 @@ func TestRelayDialFailureProbeOnlyCountsRelay(t *testing.T) {
 			if kind == "egress" {
 				_, _, _ = m.performEgressProbe(landing.Hash)
 			} else {
-				_ = m.performLatencyProbe(landing.Hash, "https://speed.example")
+				_, _ = m.performLatencyProbe(landing.Hash, []string{"https://speed.example"})
 			}
 			if landing.FailureCount.Load() != 0 || relay.FailureCount.Load() != 1 || landing.IsCircuitOpen() {
 				t.Fatalf("probe attributed to wrong node: landing=%d relay=%d", landing.FailureCount.Load(), relay.FailureCount.Load())

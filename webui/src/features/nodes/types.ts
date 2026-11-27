@@ -22,6 +22,8 @@ export type NodeSummary = {
   asn?: number;
   asn_org?: string;
   is_hosting?: boolean;
+  media_tags?: Record<string, string>;
+  media_updated_at?: string;
   last_egress_update?: string;
   last_latency_probe_attempt?: string;
   last_authority_latency_probe_attempt?: string;

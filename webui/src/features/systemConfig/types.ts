@@ -9,7 +9,12 @@ export type RuntimeConfig = {
   max_latency_test_interval: string;
   max_authority_latency_test_interval: string;
   max_egress_test_interval: string;
+  max_media_probe_interval: string;
+  media_check: boolean;
+  media_platforms: string[];
   latency_test_url: string;
+  latency_fallback_urls: string[];
+  latency_probe_samples: number;
   latency_authorities: string[];
   p2c_latency_window: string;
   latency_decay_window: string;

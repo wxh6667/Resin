@@ -501,3 +501,22 @@ func TestUpdateNodeEgressIP_LocStateMachine(t *testing.T) {
 		t.Fatalf("egress IP should update on ip change: got %v, want %v", got, ip2)
 	}
 }
+
+func TestEgressIPChangeMarksChurnTimestamp(t *testing.T) {
+	pool, subMgr := newHealthTestPool(3)
+	sub := subMgr.Lookup("s1")
+	h := addTestNode(pool, sub, `{"type":"ss","n":"egress-change"}`)
+	entry, _ := pool.GetEntry(h)
+
+	ip1 := netip.MustParseAddr("203.0.113.1")
+	pool.UpdateNodeEgressIP(h, &ip1, nil)
+	if entry.EgressChangedWithin(time.Now(), time.Hour) {
+		t.Fatal("first observed egress IP is not a change")
+	}
+
+	ip2 := netip.MustParseAddr("203.0.113.2")
+	pool.UpdateNodeEgressIP(h, &ip2, nil)
+	if !entry.EgressChangedWithin(time.Now(), time.Hour) {
+		t.Fatal("egress IP change should be recorded")
+	}
+}

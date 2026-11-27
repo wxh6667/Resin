@@ -66,12 +66,20 @@ func (e *NodeEntry) UpdateRoutingRole(role RoutingRole) (bool, []string) {
 // Feedback is applied to one specific published mode. Nil samples record an
 // attempt; Result=nil means that no health conclusion can be drawn.
 type Feedback struct {
-	Result     *bool
-	Err        error // optional failure evidence; never persisted
-	Relay      RelayInfo
-	Target     string
-	Latency    *time.Duration
-	Egress     bool
+	Result  *bool
+	Err     error // optional failure evidence; never persisted
+	Relay   RelayInfo
+	Target  string
+	Latency *time.Duration
+	Egress  bool
+	// AuthorityOnly updates only the authority probe-attempt timestamp. It is
+	// used by authority-target probes whose failure must not postpone the
+	// regular health/latency probe.
+	AuthorityOnly bool
+	// Authority forces the authority probe-attempt timestamp update even when
+	// the target domain is not listed in LatencyAuthorities (for example a
+	// full-URL authority entry).
+	Authority  bool
 	IP         *netip.Addr
 	Region     *string
 	ASN        *ASNInfo // egress-IP autonomous-system classification; nil = keep existing

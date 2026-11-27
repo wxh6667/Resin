@@ -6,10 +6,14 @@ import (
 	"log"
 	"math/rand/v2"
 	"net/netip"
+	"sort"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
+	"github.com/Resinat/Resin/internal/config"
+	"github.com/Resinat/Resin/internal/media"
 	"github.com/Resinat/Resin/internal/netutil"
 	"github.com/Resinat/Resin/internal/node"
 	"github.com/Resinat/Resin/internal/routing"
@@ -41,8 +45,19 @@ type ProbeConfig struct {
 	MaxLatencyTestInterval          func() time.Duration
 	MaxAuthorityLatencyTestInterval func() time.Duration
 
-	LatencyTestURL     func() string
-	LatencyAuthorities func() []string
+	LatencyTestURL func() string
+	// LatencyFallbackURLs are tried in order after LatencyTestURL.
+	LatencyFallbackURLs func() []string
+	// LatencyProbeSamples is the number of samples per latency probe; the
+	// median is recorded. Nil or <=0 means one sample.
+	LatencyProbeSamples func() int
+	LatencyAuthorities  func() []string
+
+	// Media unlock labels.
+	MediaCheck            func() bool
+	MediaPlatforms        func() []string
+	MaxMediaProbeInterval func() time.Duration
+	MediaFetcher          func(hash node.Hash, url, userAgent string) (netutil.OutboundHTTPResult, error)
 
 	// OnProbeEvent is called after each probe attempt completes (egress or latency).
 	// The kind parameter is "egress" or "latency".
@@ -52,6 +67,11 @@ type ProbeConfig struct {
 	// both high and normal queues are non-empty.
 	// Nil defaults to 10% chance.
 	ChooseNormalWhenBoth func() bool
+
+	// ChooseLowWhenBusy chooses whether to pop the low-priority queue while
+	// normal/high work is pending. Nil defaults to a 5% chance, so cosmetic
+	// work (media labels) makes progress without starving health probes.
+	ChooseLowWhenBusy func() bool
 
 	// ASNLookup classifies a freshly probed egress IP (AS number, org and
 	// hosting flag). Nil disables the feature; probes then never fill
@@ -76,9 +96,16 @@ type ProbeManager struct {
 	maxLatencyTestInterval          func() time.Duration
 	maxAuthorityLatencyTestInterval func() time.Duration
 	latencyTestURL                  func() string
+	latencyFallbackURLs             func() []string
+	latencyProbeSamples             func() int
 	latencyAuthorities              func() []string
+	mediaCheck                      func() bool
+	mediaPlatforms                  func() []string
+	maxMediaProbeInterval           func() time.Duration
+	mediaFetcher                    func(hash node.Hash, url, userAgent string) (netutil.OutboundHTTPResult, error)
 	asnLookup                       func(netip.Addr) node.ASNInfo
 	onProbeEvent                    func(kind string)
+	authorityProbeIndex             atomic.Uint32
 }
 
 const (
@@ -86,13 +113,30 @@ const (
 	egressTraceDomain     = "cloudflare.com"
 	defaultLatencyTestURL = "https://www.gstatic.com/generate_204"
 	defaultQueueCap       = 1024
+
+	// After an observed egress-IP change, probe more frequently for a short
+	// window so churny free nodes do not keep a stale IP until the next
+	// long-interval probe.
+	egressChurnWindow     = 2 * time.Hour
+	egressFastIntervalMax = time.Hour
+	egressFastIntervalMin = 5 * time.Minute
 )
+
+// defaultAuthorityProbeURLs maps the built-in authority domains to a target
+// that reliably returns 2xx. Custom authorities fall back to their root URL.
+var defaultAuthorityProbeURLs = map[string]string{
+	"gstatic.com":    "https://www.gstatic.com/generate_204",
+	"google.com":     "https://www.google.com/generate_204",
+	"cloudflare.com": "https://www.cloudflare.com/cdn-cgi/trace",
+	"github.com":     "https://github.com/robots.txt",
+}
 
 type probePriority uint8
 
 const (
 	probePriorityNormal probePriority = iota
 	probePriorityHigh
+	probePriorityLow
 )
 
 type probeTaskKind uint8
@@ -100,6 +144,8 @@ type probeTaskKind uint8
 const (
 	probeTaskKindEgress probeTaskKind = iota
 	probeTaskKindLatency
+	probeTaskKindAuthority
+	probeTaskKindMedia
 )
 
 type probeTaskKey struct {
@@ -161,26 +207,37 @@ type probeTaskQueue struct {
 	notEmpty             *sync.Cond
 	high                 probeTaskBuffer
 	normal               probeTaskBuffer
+	low                  probeTaskBuffer
 	highCap              int
 	normalCap            int
+	lowCap               int
 	stopped              bool
 	chooseNormalWhenBoth func() bool
+	chooseLowWhenBusy    func() bool
 }
 
-func newProbeTaskQueue(highCap, normalCap int, chooseNormalWhenBoth func() bool) *probeTaskQueue {
+func newProbeTaskQueue(highCap, normalCap, lowCap int, chooseNormalWhenBoth, chooseLowWhenBusy func() bool) *probeTaskQueue {
 	if highCap <= 0 {
 		highCap = defaultQueueCap
 	}
 	if normalCap <= 0 {
 		normalCap = defaultQueueCap
 	}
+	if lowCap <= 0 {
+		lowCap = defaultQueueCap
+	}
 	if chooseNormalWhenBoth == nil {
 		chooseNormalWhenBoth = func() bool { return rand.IntN(10) == 0 }
+	}
+	if chooseLowWhenBusy == nil {
+		chooseLowWhenBusy = func() bool { return rand.IntN(20) == 0 }
 	}
 	q := &probeTaskQueue{
 		highCap:              highCap,
 		normalCap:            normalCap,
+		lowCap:               lowCap,
 		chooseNormalWhenBoth: chooseNormalWhenBoth,
+		chooseLowWhenBusy:    chooseLowWhenBusy,
 	}
 	q.notEmpty = sync.NewCond(&q.mu)
 	return q
@@ -199,6 +256,11 @@ func (q *probeTaskQueue) Enqueue(task probeTask, priority probePriority) bool {
 			return false
 		}
 		q.high.push(task)
+	case probePriorityLow:
+		if q.low.len() >= q.lowCap {
+			return false
+		}
+		q.low.push(task)
 	default:
 		if q.normal.len() >= q.normalCap {
 			return false
@@ -221,16 +283,28 @@ func (q *probeTaskQueue) Dequeue() (probeTask, bool) {
 
 		highLen := q.high.len()
 		normalLen := q.normal.len()
+		lowLen := q.low.len()
 		switch {
 		case highLen > 0 && normalLen > 0:
+			if lowLen > 0 && q.chooseLowWhenBusy() {
+				return q.low.pop(), true
+			}
 			if q.chooseNormalWhenBoth() {
 				return q.normal.pop(), true
 			}
 			return q.high.pop(), true
 		case highLen > 0:
+			if lowLen > 0 && q.chooseLowWhenBusy() {
+				return q.low.pop(), true
+			}
 			return q.high.pop(), true
 		case normalLen > 0:
+			if lowLen > 0 && q.chooseLowWhenBusy() {
+				return q.low.pop(), true
+			}
 			return q.normal.pop(), true
+		case lowLen > 0:
+			return q.low.pop(), true
 		default:
 			q.notEmpty.Wait()
 		}
@@ -242,6 +316,7 @@ func (q *probeTaskQueue) StopDropPending() {
 	q.stopped = true
 	q.high.clear()
 	q.normal.clear()
+	q.low.clear()
 	q.mu.Unlock()
 	q.notEmpty.Broadcast()
 }
@@ -274,13 +349,19 @@ func NewProbeManager(cfg ProbeConfig) *ProbeManager {
 		stopCh:                          make(chan struct{}),
 		fetcher:                         cfg.Fetcher,
 		workerCount:                     conc,
-		taskQueue:                       newProbeTaskQueue(queueCap, queueCap, cfg.ChooseNormalWhenBoth),
+		taskQueue:                       newProbeTaskQueue(queueCap, queueCap, queueCap, cfg.ChooseNormalWhenBoth, cfg.ChooseLowWhenBusy),
 		taskStates:                      xsync.NewMap[probeTaskKey, *probeTaskState](),
 		maxEgressTestInterval:           cfg.MaxEgressTestInterval,
 		maxLatencyTestInterval:          cfg.MaxLatencyTestInterval,
 		maxAuthorityLatencyTestInterval: cfg.MaxAuthorityLatencyTestInterval,
 		latencyTestURL:                  cfg.LatencyTestURL,
+		latencyFallbackURLs:             cfg.LatencyFallbackURLs,
+		latencyProbeSamples:             cfg.LatencyProbeSamples,
 		latencyAuthorities:              cfg.LatencyAuthorities,
+		mediaCheck:                      cfg.MediaCheck,
+		mediaPlatforms:                  cfg.MediaPlatforms,
+		maxMediaProbeInterval:           cfg.MaxMediaProbeInterval,
+		mediaFetcher:                    cfg.MediaFetcher,
 		onProbeEvent:                    cfg.OnProbeEvent,
 		asnLookup:                       cfg.ASNLookup,
 	}
@@ -303,6 +384,12 @@ func (m *ProbeManager) Start() {
 	go func() {
 		defer m.wg.Done()
 		scanloop.Run(m.stopCh, scanloop.DefaultMinInterval, scanloop.DefaultJitterRange, m.scanLatency)
+	}()
+
+	m.wg.Add(1)
+	go func() {
+		defer m.wg.Done()
+		scanloop.Run(m.stopCh, scanloop.DefaultMinInterval, scanloop.DefaultJitterRange, m.scanMedia)
 	}()
 
 	for i := 0; i < m.workerCount; i++ {
@@ -339,6 +426,46 @@ func (m *ProbeManager) TriggerImmediateEgressProbe(hash node.Hash) {
 // Caller returns immediately.
 func (m *ProbeManager) TriggerImmediateLatencyProbe(hash node.Hash) {
 	m.enqueueProbe(hash, probeTaskKindLatency, probePriorityNormal)
+}
+
+// TriggerImmediateMediaProbe enqueues an async media-unlock probe for a node
+// when media checks are enabled. Caller returns immediately.
+func (m *ProbeManager) TriggerImmediateMediaProbe(hash node.Hash) {
+	if !m.mediaEnabled() {
+		return
+	}
+	m.enqueueProbe(hash, probeTaskKindMedia, probePriorityLow)
+}
+
+func (m *ProbeManager) mediaEnabled() bool {
+	if m.mediaFetcher == nil {
+		return false
+	}
+	if m.mediaCheck != nil && !m.mediaCheck() {
+		return false
+	}
+	return len(m.currentMediaPlatforms()) > 0
+}
+
+func (m *ProbeManager) currentMediaPlatforms() []string {
+	if m.mediaPlatforms == nil {
+		return nil
+	}
+	raw := m.mediaPlatforms()
+	platforms := make([]string, 0, len(raw))
+	seen := make(map[string]bool, len(raw))
+	for _, platform := range raw {
+		platform = strings.ToLower(strings.TrimSpace(platform))
+		if platform == "" || seen[platform] {
+			continue
+		}
+		if _, ok := media.Checkers[platform]; !ok {
+			continue
+		}
+		seen[platform] = true
+		platforms = append(platforms, platform)
+	}
+	return platforms
 }
 
 // TriggerChainRecovery runs only when a transport's global relay set changes
@@ -443,15 +570,13 @@ func (m *ProbeManager) ProbeLatencySync(hash node.Hash) (*LatencyProbeResult, er
 		return nil, fmt.Errorf("node outbound not ready")
 	}
 
-	testURL := m.currentLatencyTestURL()
-	domain := netutil.ExtractDomain(testURL)
-
 	// Record synchronous probe attempts for metrics parity with async paths.
 	if m.onProbeEvent != nil {
 		m.onProbeEvent("latency")
 	}
 
-	if err := m.performLatencyProbe(hash, testURL); err != nil {
+	domain, err := m.performLatencyProbe(hash, m.currentLatencyTestURLs())
+	if err != nil {
 		return nil, fmt.Errorf("latency probe failed: %w", err)
 	}
 
@@ -471,9 +596,9 @@ func (m *ProbeManager) ProbeLatencySync(hash node.Hash) (*LatencyProbeResult, er
 // scanEgress iterates all pool nodes and probes those due for egress check.
 func (m *ProbeManager) scanEgress() {
 	now := time.Now()
-	interval := 24 * time.Hour // default MaxEgressTestInterval
+	baseInterval := 24 * time.Hour // default MaxEgressTestInterval
 	if m.maxEgressTestInterval != nil {
-		interval = m.maxEgressTestInterval()
+		baseInterval = m.maxEgressTestInterval()
 	}
 	lookahead := 15 * time.Second
 	subLookup := m.pool.MakeSubLookup()
@@ -495,6 +620,7 @@ func (m *ProbeManager) scanEgress() {
 		}
 
 		// Check if due: lastAttempt + interval - lookahead <= now.
+		interval := effectiveEgressInterval(baseInterval, entry, now)
 		lastCheck := entry.LastEgressUpdateAttempt.Load()
 		if lastCheck > 0 {
 			nextDue := time.Unix(0, lastCheck).Add(interval).Add(-lookahead)
@@ -507,6 +633,25 @@ func (m *ProbeManager) scanEgress() {
 
 		return true
 	})
+}
+
+// effectiveEgressInterval shortens the probe interval for a while after an
+// observed egress-IP change, capped at one hour and floored at five minutes.
+func effectiveEgressInterval(base time.Duration, entry *node.NodeEntry, now time.Time) time.Duration {
+	if !entry.EgressChangedWithin(now, egressChurnWindow) {
+		return base
+	}
+	fast := base / 2
+	if fast > egressFastIntervalMax {
+		fast = egressFastIntervalMax
+	}
+	if fast < egressFastIntervalMin {
+		fast = egressFastIntervalMin
+	}
+	if fast < base {
+		return fast
+	}
+	return base
 }
 
 // scanLatency iterates all pool nodes and probes those due for latency check.
@@ -522,10 +667,7 @@ func (m *ProbeManager) scanLatency() {
 	}
 	lookahead := 15 * time.Second
 	subLookup := m.pool.MakeSubLookup()
-	var authorities []string
-	if m.latencyAuthorities != nil {
-		authorities = m.latencyAuthorities()
-	}
+	authorities := m.currentAuthorityTargets()
 
 	m.pool.Range(func(h node.Hash, entry *node.NodeEntry) bool {
 		select {
@@ -542,12 +684,59 @@ func (m *ProbeManager) scanLatency() {
 			return true // skip nil outbound
 		}
 
-		if !m.isLatencyProbeDue(entry, now, maxLatencyInterval, maxAuthorityInterval, authorities, lookahead) {
-			return true
+		if m.isRegularLatencyProbeDue(entry, now, maxLatencyInterval, lookahead) {
+			m.enqueueProbe(h, probeTaskKindLatency, probePriorityNormal)
+		}
+		if m.isAuthorityLatencyProbeDue(entry, now, maxAuthorityInterval, authorities, lookahead) {
+			m.enqueueProbe(h, probeTaskKindAuthority, probePriorityNormal)
 		}
 
-		m.enqueueProbe(h, probeTaskKindLatency, probePriorityNormal)
+		return true
+	})
+}
 
+// scanMedia enqueues media-unlock probes for nodes whose snapshot is due.
+func (m *ProbeManager) scanMedia() {
+	if !m.mediaEnabled() {
+		return
+	}
+	now := time.Now()
+	interval := 12 * time.Hour // default MaxMediaProbeInterval
+	if m.maxMediaProbeInterval != nil {
+		interval = m.maxMediaProbeInterval()
+	}
+	lookahead := 15 * time.Second
+	subLookup := m.pool.MakeSubLookup()
+
+	m.pool.Range(func(h node.Hash, entry *node.NodeEntry) bool {
+		select {
+		case <-m.stopCh:
+			return false
+		default:
+		}
+
+		if entry.IsDisabledBySubscriptions(subLookup) {
+			return true
+		}
+		// Media is cosmetic and only meaningful for routable nodes. Skip
+		// circuit-open nodes so a large dead free-node pool cannot consume
+		// media probe capacity; recovered nodes become eligible again.
+		if entry.IsCircuitOpen() {
+			return true
+		}
+		// Wait for the outbound created by the egress/latency probes instead
+		// of driving initialization here.
+		if entry.Outbound.Load() == nil {
+			return true
+		}
+		last := entry.LastMediaProbeAttempt.Load()
+		if last > 0 {
+			nextDue := time.Unix(0, last).Add(interval).Add(-lookahead)
+			if now.Before(nextDue) {
+				return true
+			}
+		}
+		m.enqueueProbe(h, probeTaskKindMedia, probePriorityLow)
 		return true
 	})
 }
@@ -581,10 +770,17 @@ func (m *ProbeManager) executeTask(task probeTask) {
 		m.ensureOutbound(task.key.hash)
 	}
 	if !entry.HasOutbound() {
+		if task.key.kind == probeTaskKindMedia {
+			// Leave the media attempt timestamp untouched so the next scan
+			// retries once the outbound is ready. scanMedia skips nodes whose
+			// outbound is still nil, so this cannot spin.
+			return
+		}
 		// A failed initialization still counts as a scheduling attempt. Relay
 		// availability events can retry sooner without a per-tick busy loop.
 		f := node.Feedback{Egress: task.key.kind == probeTaskKindEgress}
 		if !f.Egress {
+			f.AuthorityOnly = task.key.kind == probeTaskKindAuthority
 			f.Target = m.currentLatencyTestURL()
 		}
 		m.pool.ApplyFeedback(task.key.hash, entry.RoutingVersion(), f)
@@ -595,7 +791,11 @@ func (m *ProbeManager) executeTask(task probeTask) {
 	case probeTaskKindEgress:
 		m.probeEgress(task.key.hash, entry)
 	case probeTaskKindLatency:
-		m.probeLatency(task.key.hash, entry, m.currentLatencyTestURL())
+		m.probeLatency(task.key.hash, entry, m.currentLatencyTestURLs())
+	case probeTaskKindAuthority:
+		m.probeAuthority(task.key.hash, entry)
+	case probeTaskKindMedia:
+		m.probeMedia(task.key.hash, entry)
 	}
 }
 
@@ -752,34 +952,39 @@ func (m *ProbeManager) tryDeleteTaskState(key probeTaskKey, state *probeTaskStat
 	})
 }
 
-// isLatencyProbeDue checks whether a node needs a latency probe, based on
-// last probe-attempt timestamps (not latency-table timestamps).
-func (m *ProbeManager) isLatencyProbeDue(
+// isRegularLatencyProbeDue checks the primary latency-probe schedule using
+// probe-attempt timestamps (not latency-table timestamps).
+func (m *ProbeManager) isRegularLatencyProbeDue(
 	entry *node.NodeEntry,
 	now time.Time,
-	maxLatencyInterval, maxAuthorityInterval time.Duration,
+	maxInterval time.Duration,
+	lookahead time.Duration,
+) bool {
+	last := entry.LastLatencyProbeAttempt.Load()
+	if last == 0 {
+		return true
+	}
+	deadline := time.Unix(0, last).Add(maxInterval).Add(-lookahead)
+	return !now.Before(deadline)
+}
+
+// isAuthorityLatencyProbeDue checks the rotating authority-probe schedule.
+func (m *ProbeManager) isAuthorityLatencyProbeDue(
+	entry *node.NodeEntry,
+	now time.Time,
+	maxInterval time.Duration,
 	authorities []string,
 	lookahead time.Duration,
 ) bool {
-	lastAny := entry.LastLatencyProbeAttempt.Load()
-	if lastAny == 0 {
-		return true
-	}
-	anyDeadline := time.Unix(0, lastAny).Add(maxLatencyInterval).Add(-lookahead)
-	if !now.Before(anyDeadline) {
-		return true
-	}
-
 	if len(authorities) == 0 {
 		return false
 	}
-
-	lastAuthority := entry.LastAuthorityLatencyProbeAttempt.Load()
-	if lastAuthority == 0 {
+	last := entry.LastAuthorityLatencyProbeAttempt.Load()
+	if last == 0 {
 		return true
 	}
-	authorityDeadline := time.Unix(0, lastAuthority).Add(maxAuthorityInterval).Add(-lookahead)
-	return !now.Before(authorityDeadline)
+	deadline := time.Unix(0, last).Add(maxInterval).Add(-lookahead)
+	return !now.Before(deadline)
 }
 
 // probeEgress performs a single egress probe against a node via Cloudflare trace.
@@ -809,9 +1014,9 @@ func (m *ProbeManager) probeEgress(hash node.Hash, entry *node.NodeEntry) {
 	}
 }
 
-// probeLatency performs a latency probe against a node using the configured test URL.
-// Writes back: RecordResult, RecordLatency.
-func (m *ProbeManager) probeLatency(hash node.Hash, entry *node.NodeEntry, testURL string) {
+// probeLatency performs a latency probe against a node using the configured
+// target list. Writes back: RecordResult, RecordLatency.
+func (m *ProbeManager) probeLatency(hash node.Hash, entry *node.NodeEntry, testURLs []string) {
 	if m.fetcher == nil {
 		return
 	}
@@ -825,10 +1030,165 @@ func (m *ProbeManager) probeLatency(hash node.Hash, entry *node.NodeEntry, testU
 		m.onProbeEvent("latency")
 	}
 
-	if err := m.performLatencyProbe(hash, testURL); err != nil {
+	if _, err := m.performLatencyProbe(hash, testURLs); err != nil {
 		log.Printf("[probe] latency probe failed for %s: %v", hash.Hex(), err)
 		return
 	}
+}
+
+// probeAuthority probes one rotating authority domain. Target-specific
+// failures are recorded as attempts only and never count as node failures.
+func (m *ProbeManager) probeAuthority(hash node.Hash, entry *node.NodeEntry) {
+	if m.fetcher == nil || entry.Outbound.Load() == nil {
+		return
+	}
+	if m.onProbeEvent != nil {
+		m.onProbeEvent("latency")
+	}
+	if err := m.performAuthorityProbe(hash); err != nil {
+		log.Printf("[probe] authority probe failed for %s: %v", hash.Hex(), err)
+	}
+}
+
+// performAuthorityProbe probes the next authority target in round-robin order.
+func (m *ProbeManager) performAuthorityProbe(hash node.Hash) error {
+	entry, ok := m.pool.GetEntry(hash)
+	if !ok {
+		return fmt.Errorf("node not found")
+	}
+	testURL := m.nextAuthorityProbeURL()
+	if testURL == "" {
+		return nil
+	}
+	version := entry.RoutingVersion()
+	domain := netutil.ExtractDomain(testURL)
+	result, err := m.fetcher(hash, testURL)
+	message := ""
+	if err != nil {
+		message = err.Error()
+		f := node.Feedback{
+			Target:        domain,
+			AuthorityOnly: true,
+			LastError:     &message,
+			Err:           err,
+			Relay:         result.Relay,
+		}
+		m.pool.ApplyFeedback(hash, version, f)
+		return err
+	}
+	success := true
+	f := node.Feedback{
+		Target:    domain,
+		LastError: &message,
+		Relay:     result.Relay,
+		Result:    &success,
+		Authority: true,
+	}
+	if result.Latency > 0 {
+		f.Latency = &result.Latency
+	}
+	m.pool.ApplyFeedback(hash, version, f)
+	return nil
+}
+
+func (m *ProbeManager) nextAuthorityProbeURL() string {
+	authorities := m.currentAuthorityTargets()
+	if len(authorities) == 0 {
+		return ""
+	}
+	index := m.authorityProbeIndex.Add(1) - 1
+	return authorityProbeURL(authorities[int(index)%len(authorities)])
+}
+
+// currentAuthorityTargets returns configured authority entries with blanks
+// removed so scheduling never picks an empty target.
+func (m *ProbeManager) currentAuthorityTargets() []string {
+	if m.latencyAuthorities == nil {
+		return nil
+	}
+	raw := m.latencyAuthorities()
+	targets := make([]string, 0, len(raw))
+	for _, authority := range raw {
+		if strings.TrimSpace(authority) != "" {
+			targets = append(targets, authority)
+		}
+	}
+	return targets
+}
+
+// authorityProbeURL maps an authority entry to a probe target. Entries that
+// already carry a scheme are used verbatim; known domains use a reliable path;
+// others fall back to their root URL.
+func authorityProbeURL(authority string) string {
+	authority = strings.TrimSpace(authority)
+	if authority == "" {
+		return ""
+	}
+	if strings.Contains(authority, "://") {
+		return authority
+	}
+	if strings.HasPrefix(authority, "//") {
+		return "https:" + authority
+	}
+	if testURL, ok := defaultAuthorityProbeURLs[strings.ToLower(authority)]; ok {
+		return testURL
+	}
+	if strings.Contains(authority, "/") {
+		return "https://" + authority
+	}
+	return "https://" + authority + "/"
+}
+
+// probeMedia runs the configured media-unlock detectors through the node.
+// It never affects node health; only the media snapshot and attempt timestamp
+// are updated.
+func (m *ProbeManager) probeMedia(hash node.Hash, entry *node.NodeEntry) {
+	if !m.mediaEnabled() || entry.Outbound.Load() == nil {
+		return
+	}
+	if m.onProbeEvent != nil {
+		m.onProbeEvent("media")
+	}
+	m.performMediaProbe(hash)
+}
+
+func (m *ProbeManager) performMediaProbe(hash node.Hash) {
+	entry, ok := m.pool.GetEntry(hash)
+	if !ok {
+		return
+	}
+	platforms := m.currentMediaPlatforms()
+	if len(platforms) == 0 {
+		return
+	}
+	fetcher := func(url, userAgent string) (media.Response, error) {
+		res, err := m.mediaFetcher(hash, url, userAgent)
+		return media.Response{StatusCode: res.StatusCode, Body: res.Body}, err
+	}
+
+	tags := make(map[string]string, len(platforms))
+	checked := false
+	for _, platform := range platforms {
+		checker := media.Checkers[platform]
+		if checker == nil {
+			continue
+		}
+		result := checker(fetcher)
+		if result.Checked {
+			checked = true
+		}
+		if result.Tag != "" {
+			tags[platform] = result.Tag
+		}
+	}
+
+	now := time.Now()
+	// Only publish when at least one detector got a response. A node that
+	// cannot reach any platform keeps its previous snapshot.
+	if checked {
+		entry.SetMediaTags(tags, now)
+	}
+	entry.LastMediaProbeAttempt.Store(now.UnixNano())
 }
 
 func (m *ProbeManager) performEgressProbe(hash node.Hash) (netip.Addr, egressProbeErrorStage, error) {
@@ -843,7 +1203,11 @@ func (m *ProbeManager) performEgressProbe(hash node.Hash) (netip.Addr, egressPro
 	f := node.Feedback{Egress: true, LastError: &message, Err: err, Relay: result.Relay}
 	if err != nil {
 		message = err.Error()
-		if !errors.Is(err, routing.ErrNoAvailableRelay) {
+		// A failed trace request is not, by itself, a health failure: the exit
+		// may block Cloudflare while remaining reachable for other targets.
+		// Relay errors still carry failure evidence for relay attribution.
+		var relayErr *node.RelayError
+		if errors.As(err, &relayErr) {
 			f.Result = &success
 		}
 		m.pool.ApplyFeedback(hash, version, f)
@@ -867,33 +1231,149 @@ func (m *ProbeManager) performEgressProbe(hash node.Hash) (netip.Addr, egressPro
 	}
 	return ip, egressProbeNoError, nil
 }
-func (m *ProbeManager) performLatencyProbe(hash node.Hash, testURL string) error {
+
+// performLatencyProbe probes the node against testURLs in order and records one
+// health conclusion. With LatencyProbeSamples > 1 it takes multiple samples and
+// records the median; the probe passes when a majority of samples succeed.
+// It returns the domain that produced the recorded latency.
+func (m *ProbeManager) performLatencyProbe(hash node.Hash, testURLs []string) (string, error) {
 	entry, ok := m.pool.GetEntry(hash)
 	if !ok {
-		return fmt.Errorf("node not found")
+		return "", fmt.Errorf("node not found")
 	}
 	version := entry.RoutingVersion()
-	result, err := m.fetcher(hash, testURL)
+	if len(testURLs) == 0 {
+		testURLs = []string{defaultLatencyTestURL}
+	}
+
+	samples := m.currentLatencyProbeSamples()
+	selected := ""
+	successes := 0
+	latencies := make([]time.Duration, 0, samples)
+	var lastErr error
+	var lastRelay node.RelayInfo
+
+	for i := 0; i < samples; i++ {
+		// After the first success, stick to the same target so all samples
+		// describe the same path/domain; fall back only when none succeeded yet.
+		candidates := testURLs
+		if selected != "" {
+			candidates = []string{selected}
+		}
+		for _, testURL := range candidates {
+			result, err := m.fetcher(hash, testURL)
+			if err != nil {
+				lastErr = err
+				continue
+			}
+			lastRelay = result.Relay
+			// A successful fetch with no TLS-handshake sample (for example a
+			// plain-HTTP target) is still a healthy probe; it just contributes
+			// no latency observation.
+			selected = testURL
+			successes++
+			if result.Latency > 0 {
+				latencies = append(latencies, result.Latency)
+			}
+			break
+		}
+	}
+
+	target := selected
+	if target == "" {
+		target = testURLs[0]
+	}
+	domain := netutil.ExtractDomain(target)
 	message := ""
-	success := err == nil
-	f := node.Feedback{Target: netutil.ExtractDomain(testURL), LastError: &message, Err: err, Relay: result.Relay}
-	if err != nil {
-		message = err.Error()
-		if !errors.Is(err, routing.ErrNoAvailableRelay) {
-			f.Result = &success
+
+	required := samples/2 + 1
+	success := successes >= required
+	f := node.Feedback{Target: domain, LastError: &message, Relay: lastRelay}
+	if success {
+		f.Result = &success
+		if len(latencies) > 0 {
+			median := medianDuration(latencies)
+			f.Latency = &median
 		}
 	} else {
-		f.Result = &success
-		f.Latency = &result.Latency
+		if lastErr != nil {
+			message = lastErr.Error()
+			f.Err = lastErr
+		}
+		if lastErr == nil || !errors.Is(lastErr, routing.ErrNoAvailableRelay) {
+			failed := false
+			f.Result = &failed
+		}
 	}
 	m.pool.ApplyFeedback(hash, version, f)
-	return err
+
+	if success {
+		return domain, nil
+	}
+	if lastErr != nil {
+		return "", lastErr
+	}
+	return "", fmt.Errorf("latency probe failed")
+}
+
+// medianDuration returns the median of values without mutating the input.
+func medianDuration(values []time.Duration) time.Duration {
+	sorted := append([]time.Duration(nil), values...)
+	sort.Slice(sorted, func(i, j int) bool { return sorted[i] < sorted[j] })
+	n := len(sorted)
+	if n%2 == 1 {
+		return sorted[n/2]
+	}
+	return (sorted[n/2-1] + sorted[n/2]) / 2
+}
+
+// currentLatencyTestURLs returns the primary target followed by configured
+// fallbacks, trimmed and de-duplicated. The primary always comes first.
+func (m *ProbeManager) currentLatencyTestURLs() []string {
+	primary := defaultLatencyTestURL
+	if m.latencyTestURL != nil {
+		primary = strings.TrimSpace(m.latencyTestURL())
+	}
+
+	urls := make([]string, 0, 1)
+	seen := make(map[string]struct{})
+	if primary != "" {
+		urls = append(urls, primary)
+		seen[primary] = struct{}{}
+	}
+	if m.latencyFallbackURLs != nil {
+		for _, raw := range m.latencyFallbackURLs() {
+			fallback := strings.TrimSpace(raw)
+			if fallback == "" {
+				continue
+			}
+			if _, dup := seen[fallback]; dup {
+				continue
+			}
+			seen[fallback] = struct{}{}
+			urls = append(urls, fallback)
+		}
+	}
+	if len(urls) == 0 {
+		urls = append(urls, defaultLatencyTestURL)
+	}
+	return urls
 }
 
 func (m *ProbeManager) currentLatencyTestURL() string {
-	testURL := defaultLatencyTestURL
-	if m.latencyTestURL != nil {
-		testURL = m.latencyTestURL()
+	return m.currentLatencyTestURLs()[0]
+}
+
+func (m *ProbeManager) currentLatencyProbeSamples() int {
+	samples := 1
+	if m.latencyProbeSamples != nil {
+		samples = m.latencyProbeSamples()
 	}
-	return testURL
+	if samples < 1 {
+		samples = 1
+	}
+	if samples > config.MaxLatencyProbeSamples {
+		samples = config.MaxLatencyProbeSamples
+	}
+	return samples
 }

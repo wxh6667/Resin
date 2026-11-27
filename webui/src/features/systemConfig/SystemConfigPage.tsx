@@ -25,7 +25,12 @@ type RuntimeConfigForm = {
   max_latency_test_interval: string;
   max_authority_latency_test_interval: string;
   max_egress_test_interval: string;
+  max_media_probe_interval: string;
+  media_check: boolean;
+  media_platforms_raw: string;
   latency_test_url: string;
+  latency_fallback_urls_raw: string;
+  latency_probe_samples: string;
   latency_authorities_raw: string;
   p2c_latency_window: string;
   latency_decay_window: string;
@@ -44,7 +49,12 @@ const EDITABLE_FIELDS: Array<keyof RuntimeConfig> = [
   "max_latency_test_interval",
   "max_authority_latency_test_interval",
   "max_egress_test_interval",
+  "max_media_probe_interval",
+  "media_check",
+  "media_platforms",
   "latency_test_url",
+  "latency_fallback_urls",
+  "latency_probe_samples",
   "latency_authorities",
   "p2c_latency_window",
   "latency_decay_window",
@@ -63,7 +73,12 @@ const FIELD_LABELS: Record<keyof RuntimeConfig, string> = {
   max_latency_test_interval: "节点延迟最大测试间隔",
   max_authority_latency_test_interval: "权威域名最大测试间隔",
   max_egress_test_interval: "出口 IP 更新检查间隔",
+  max_media_probe_interval: "媒体解锁检测间隔",
+  media_check: "启用媒体解锁检测",
+  media_platforms: "媒体解锁检测平台",
   latency_test_url: "延迟测试目标 URL",
+  latency_fallback_urls: "延迟测试备用 URL",
+  latency_probe_samples: "延迟采样次数",
   latency_authorities: "延迟测试权威域名列表",
   p2c_latency_window: "P2C 延迟衰减窗口",
   latency_decay_window: "历史延迟衰减窗口",
@@ -100,7 +115,12 @@ function configToForm(config: RuntimeConfig): RuntimeConfigForm {
     max_latency_test_interval: config.max_latency_test_interval,
     max_authority_latency_test_interval: config.max_authority_latency_test_interval,
     max_egress_test_interval: config.max_egress_test_interval,
+    max_media_probe_interval: config.max_media_probe_interval,
+    media_check: config.media_check,
+    media_platforms_raw: config.media_platforms.join("\n"),
     latency_test_url: config.latency_test_url,
+    latency_fallback_urls_raw: config.latency_fallback_urls.join("\n"),
+    latency_probe_samples: String(config.latency_probe_samples),
     latency_authorities_raw: config.latency_authorities.join("\n"),
     p2c_latency_window: config.p2c_latency_window,
     latency_decay_window: config.latency_decay_window,
@@ -142,6 +162,14 @@ function parseAuthorities(raw: string): string[] {
   return Array.from(new Set(items));
 }
 
+function parseProbeSamples(raw: string): number {
+  const parsed = parseNonNegativeInt("延迟采样次数", raw);
+  if (parsed < 1 || parsed > 5) {
+    throw new Error("延迟采样次数必须在 1 到 5 之间");
+  }
+  return parsed;
+}
+
 function parseForm(form: RuntimeConfigForm): RuntimeConfig {
   const latencyURL = form.latency_test_url.trim();
   if (!latencyURL) {
@@ -174,7 +202,12 @@ function parseForm(form: RuntimeConfigForm): RuntimeConfig {
       form.max_authority_latency_test_interval,
     ),
     max_egress_test_interval: parseDurationField("出口 IP 更新检查间隔", form.max_egress_test_interval),
+    max_media_probe_interval: parseDurationField("媒体解锁检测间隔", form.max_media_probe_interval),
+    media_check: form.media_check,
+    media_platforms: parseAuthorities(form.media_platforms_raw),
     latency_test_url: latencyURL,
+    latency_fallback_urls: parseAuthorities(form.latency_fallback_urls_raw),
+    latency_probe_samples: parseProbeSamples(form.latency_probe_samples),
     latency_authorities: parseAuthorities(form.latency_authorities_raw),
     p2c_latency_window: parseDurationField("P2C 延迟衰减窗口", form.p2c_latency_window),
     latency_decay_window: parseDurationField("历史延迟衰减窗口", form.latency_decay_window),
@@ -587,6 +620,36 @@ export function SystemConfigPage() {
                     />
                   </div>
 
+                  <div className="field-group field-span-2">
+                    <div style={{ display: "flex", alignItems: "center" }}>
+                      <label className="field-label" htmlFor="sys-latency-fallback-urls" style={{ margin: 0 }}>
+                        {t("延迟测试备用 URL（每行一个，主 URL 失败后按顺序尝试）")}
+                      </label>
+                      {renderRestoreButton("latency_fallback_urls_raw")}
+                    </div>
+                    <Textarea
+                      id="sys-latency-fallback-urls"
+                      rows={3}
+                      placeholder={"https://www.cloudflare.com/cdn-cgi/trace"}
+                      value={form.latency_fallback_urls_raw}
+                      onChange={(event) => setFormField("latency_fallback_urls_raw", event.target.value)}
+                    />
+                  </div>
+
+                  <div className="field-group">
+                    <div style={{ display: "flex", alignItems: "center" }}>
+                      <label className="field-label" htmlFor="sys-latency-probe-samples" style={{ margin: 0 }}>
+                        {t("延迟采样次数")}
+                      </label>
+                      {renderRestoreButton("latency_probe_samples")}
+                    </div>
+                    <Input
+                      id="sys-latency-probe-samples"
+                      value={form.latency_probe_samples}
+                      onChange={(event) => setFormField("latency_probe_samples", event.target.value)}
+                    />
+                  </div>
+
                   <div className="field-group">
                     <div style={{ display: "flex", alignItems: "center" }}>
                       <label className="field-label" htmlFor="sys-max-latency-int" style={{ margin: 0 }}>
@@ -670,6 +733,55 @@ export function SystemConfigPage() {
                       placeholder={"gstatic.com\ngoogle.com\ncloudflare.com"}
                       value={form.latency_authorities_raw}
                       onChange={(event) => setFormField("latency_authorities_raw", event.target.value)}
+                    />
+                  </div>
+                </div>
+              </section>
+
+              <section className="syscfg-section">
+                <h4>{t("媒体解锁")}</h4>
+                <div className="form-grid">
+                  <div className="field-group">
+                    <div style={{ display: "flex", alignItems: "center" }}>
+                      <label className="field-label" htmlFor="sys-media-check" style={{ margin: 0 }}>
+                        {t("启用媒体解锁检测")}
+                      </label>
+                      {renderRestoreButton("media_check")}
+                    </div>
+                    <Switch
+                      id="sys-media-check"
+                      checked={form.media_check}
+                      onChange={(event) => setFormField("media_check", event.target.checked)}
+                    />
+                  </div>
+
+                  <div className="field-group">
+                    <div style={{ display: "flex", alignItems: "center" }}>
+                      <label className="field-label" htmlFor="sys-media-interval" style={{ margin: 0 }}>
+                        {t("媒体解锁检测间隔")}
+                      </label>
+                      {renderRestoreButton("max_media_probe_interval")}
+                    </div>
+                    <Input
+                      id="sys-media-interval"
+                      value={form.max_media_probe_interval}
+                      onChange={(event) => setFormField("max_media_probe_interval", event.target.value)}
+                    />
+                  </div>
+
+                  <div className="field-group field-span-2">
+                    <div style={{ display: "flex", alignItems: "center" }}>
+                      <label className="field-label" htmlFor="sys-media-platforms" style={{ margin: 0 }}>
+                        {t("媒体解锁检测平台（每行一个）")}
+                      </label>
+                      {renderRestoreButton("media_platforms_raw")}
+                    </div>
+                    <Textarea
+                      id="sys-media-platforms"
+                      rows={4}
+                      placeholder={"openai\nnetflix\nyoutube\ndisney\nclaude"}
+                      value={form.media_platforms_raw}
+                      onChange={(event) => setFormField("media_platforms_raw", event.target.value)}
                     />
                   </div>
                 </div>

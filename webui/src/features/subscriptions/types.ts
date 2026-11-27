@@ -7,6 +7,9 @@ export type Subscription = {
   update_interval: string;
   node_count: number;
   healthy_node_count: number;
+  circuit_open_count: number;
+  measured_node_count: number;
+  avg_latency_ms: number;
   ephemeral: boolean;
   incremental_alive_nodes: boolean;
   chain_proxy: boolean;

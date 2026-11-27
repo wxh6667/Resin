@@ -619,28 +619,30 @@ type PlatformSpecFilter struct {
 
 // NodeSummary is the API response for a node.
 type NodeSummary struct {
-	NodeHash                         string    `json:"node_hash"`
-	CreatedAt                        string    `json:"created_at"`
-	Enabled                          bool      `json:"enabled"`
-	DisplayTag                       string    `json:"display_tag,omitempty"`
-	ChainProxy                       bool      `json:"chain_proxy"`
-	RelayNodeHash                    string    `json:"relay_node_hash,omitempty"`
-	RelayNodeTag                     string    `json:"relay_node_tag,omitempty"`
-	HasOutbound                      bool      `json:"has_outbound"`
-	LastError                        string    `json:"last_error,omitempty"`
-	CircuitOpenSince                 *string   `json:"circuit_open_since"`
-	FailureCount                     int       `json:"failure_count"`
-	EgressIP                         string    `json:"egress_ip,omitempty"`
-	Region                           string    `json:"region,omitempty"`
-	LastEgressUpdate                 string    `json:"last_egress_update,omitempty"`
-	LastLatencyProbeAttempt          string    `json:"last_latency_probe_attempt,omitempty"`
-	LastAuthorityLatencyProbeAttempt string    `json:"last_authority_latency_probe_attempt,omitempty"`
-	ReferenceLatencyMs               *float64  `json:"reference_latency_ms,omitempty"`
-	LastEgressUpdateAttempt          string    `json:"last_egress_update_attempt,omitempty"`
-	ASN                              uint32    `json:"asn,omitempty"`
-	ASNOrg                           string    `json:"asn_org,omitempty"`
-	IsHosting                        bool      `json:"is_hosting"`
-	Tags                             []NodeTag `json:"tags"`
+	NodeHash                         string            `json:"node_hash"`
+	CreatedAt                        string            `json:"created_at"`
+	Enabled                          bool              `json:"enabled"`
+	DisplayTag                       string            `json:"display_tag,omitempty"`
+	ChainProxy                       bool              `json:"chain_proxy"`
+	RelayNodeHash                    string            `json:"relay_node_hash,omitempty"`
+	RelayNodeTag                     string            `json:"relay_node_tag,omitempty"`
+	HasOutbound                      bool              `json:"has_outbound"`
+	LastError                        string            `json:"last_error,omitempty"`
+	CircuitOpenSince                 *string           `json:"circuit_open_since"`
+	FailureCount                     int               `json:"failure_count"`
+	EgressIP                         string            `json:"egress_ip,omitempty"`
+	Region                           string            `json:"region,omitempty"`
+	LastEgressUpdate                 string            `json:"last_egress_update,omitempty"`
+	LastLatencyProbeAttempt          string            `json:"last_latency_probe_attempt,omitempty"`
+	LastAuthorityLatencyProbeAttempt string            `json:"last_authority_latency_probe_attempt,omitempty"`
+	ReferenceLatencyMs               *float64          `json:"reference_latency_ms,omitempty"`
+	LastEgressUpdateAttempt          string            `json:"last_egress_update_attempt,omitempty"`
+	ASN                              uint32            `json:"asn,omitempty"`
+	ASNOrg                           string            `json:"asn_org,omitempty"`
+	IsHosting                        bool              `json:"is_hosting"`
+	MediaTags                        map[string]string `json:"media_tags,omitempty"`
+	MediaUpdatedAt                   string            `json:"media_updated_at,omitempty"`
+	Tags                             []NodeTag         `json:"tags"`
 }
 
 // IsHealthyAndEnabled follows the node-summary health rule used by API/UI
@@ -720,6 +722,10 @@ func (s *ControlPlaneService) nodeEntryToSummary(h node.Hash, entry *node.NodeEn
 	}
 	if lastEgressAttempt := entry.LastEgressUpdateAttempt.Load(); lastEgressAttempt > 0 {
 		ns.LastEgressUpdateAttempt = time.Unix(0, lastEgressAttempt).UTC().Format(time.RFC3339Nano)
+	}
+	if mediaInfo, ok := entry.GetMediaInfo(); ok {
+		ns.MediaTags = mediaInfo.Tags
+		ns.MediaUpdatedAt = mediaInfo.UpdatedAt.UTC().Format(time.RFC3339Nano)
 	}
 
 	// Build tags.

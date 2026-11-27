@@ -3,6 +3,7 @@ package probe
 import (
 	"errors"
 	"net/netip"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -79,9 +80,10 @@ func TestProbeEgress_Success(t *testing.T) {
 	}
 }
 
-// TestProbeEgress_Failure verifies that a failed egress probe calls
-// RecordResult(false) and accumulates failure count.
-func TestProbeEgress_Failure(t *testing.T) {
+// TestProbeEgress_TargetFailureDoesNotCount verifies that a failed trace
+// request records the error but does not accumulate a health failure: the
+// exit may block Cloudflare while remaining usable for other targets.
+func TestProbeEgress_TargetFailureDoesNotCount(t *testing.T) {
 	pool := topology.NewGlobalNodePool(topology.PoolConfig{
 		MaxLatencyTableEntries: 16,
 		MaxConsecutiveFailures: func() int { return 3 },
@@ -95,6 +97,9 @@ func TestProbeEgress_Failure(t *testing.T) {
 		t.Fatal("entry not found")
 	}
 	storeOutbound(entry)
+	// New nodes start circuit-open; mark this one healthy first so the test
+	// observes whether the probe reopens it.
+	pool.RecordResult(hash, true)
 
 	mgr := NewProbeManager(ProbeConfig{
 		Pool: pool,
@@ -105,8 +110,17 @@ func TestProbeEgress_Failure(t *testing.T) {
 
 	mgr.probeEgress(hash, entry)
 
-	if entry.FailureCount.Load() != 1 {
-		t.Fatalf("expected 1 failure, got %d", entry.FailureCount.Load())
+	if entry.FailureCount.Load() != 0 {
+		t.Fatalf("expected 0 health failures, got %d", entry.FailureCount.Load())
+	}
+	if entry.IsCircuitOpen() {
+		t.Fatal("circuit should stay closed for a target-only failure")
+	}
+	if entry.GetLastError() == "" {
+		t.Fatal("expected probe error to be recorded")
+	}
+	if entry.LastEgressUpdateAttempt.Load() == 0 {
+		t.Fatal("expected probe attempt timestamp to be recorded")
 	}
 
 	// No latency or egress IP should be recorded.
@@ -115,8 +129,9 @@ func TestProbeEgress_Failure(t *testing.T) {
 	}
 }
 
-// TestProbeEgress_CircuitBreak verifies consecutive failures trigger circuit break.
-func TestProbeEgress_CircuitBreak(t *testing.T) {
+// TestProbeEgress_RepeatedTargetFailuresKeepCircuitClosed verifies that
+// repeated trace failures alone never open the circuit.
+func TestProbeEgress_RepeatedTargetFailuresKeepCircuitClosed(t *testing.T) {
 	pool := topology.NewGlobalNodePool(topology.PoolConfig{
 		MaxLatencyTableEntries: 16,
 		MaxConsecutiveFailures: func() int { return 2 },
@@ -130,6 +145,7 @@ func TestProbeEgress_CircuitBreak(t *testing.T) {
 		t.Fatal("entry not found")
 	}
 	storeOutbound(entry)
+	pool.RecordResult(hash, true)
 
 	mgr := NewProbeManager(ProbeConfig{
 		Pool: pool,
@@ -141,8 +157,11 @@ func TestProbeEgress_CircuitBreak(t *testing.T) {
 	mgr.probeEgress(hash, entry)
 	mgr.probeEgress(hash, entry)
 
-	if entry.CircuitOpenSince.Load() == 0 {
-		t.Fatal("circuit should be open after 2 consecutive failures")
+	if entry.FailureCount.Load() != 0 {
+		t.Fatalf("expected 0 health failures, got %d", entry.FailureCount.Load())
+	}
+	if entry.CircuitOpenSince.Load() != 0 {
+		t.Fatal("circuit should stay closed for target-only failures")
 	}
 }
 
@@ -169,7 +188,7 @@ func TestProbeLatency_Success(t *testing.T) {
 		},
 	})
 
-	mgr.probeLatency(hash, entry, "https://www.gstatic.com/generate_204")
+	mgr.probeLatency(hash, entry, []string{"https://www.gstatic.com/generate_204"})
 
 	if entry.FailureCount.Load() != 0 {
 		t.Fatalf("expected 0 failures, got %d", entry.FailureCount.Load())
@@ -204,7 +223,7 @@ func TestProbeLatency_Failure(t *testing.T) {
 		},
 	})
 
-	mgr.probeLatency(hash, entry, "https://www.gstatic.com/generate_204")
+	mgr.probeLatency(hash, entry, []string{"https://www.gstatic.com/generate_204"})
 
 	if entry.FailureCount.Load() != 1 {
 		t.Fatalf("expected 1 failure, got %d", entry.FailureCount.Load())
@@ -303,7 +322,7 @@ func TestProbeLatency_ZeroLatencyIgnored(t *testing.T) {
 		},
 	})
 
-	mgr.probeLatency(hash, entry, "https://www.gstatic.com/generate_204")
+	mgr.probeLatency(hash, entry, []string{"https://www.gstatic.com/generate_204"})
 
 	if entry.FailureCount.Load() != 0 {
 		t.Fatalf("expected 0 failures, got %d", entry.FailureCount.Load())
@@ -912,7 +931,7 @@ func TestProbeSync_EmitsProbeEvents(t *testing.T) {
 	}
 }
 
-func TestIsLatencyProbeDue_UsesAttemptTimestamps(t *testing.T) {
+func TestLatencyProbeDue_UsesAttemptTimestamps(t *testing.T) {
 	mgr := NewProbeManager(ProbeConfig{})
 	hash := node.HashFromRawOptions([]byte(`{"type":"due-check"}`))
 	entry := node.NewNodeEntry(hash, []byte(`{"type":"due-check"}`), time.Now(), 16)
@@ -927,14 +946,20 @@ func TestIsLatencyProbeDue_UsesAttemptTimestamps(t *testing.T) {
 
 	entry.LastLatencyProbeAttempt.Store(now.Add(-10 * time.Minute).UnixNano())
 	entry.LastAuthorityLatencyProbeAttempt.Store(now.Add(-10 * time.Minute).UnixNano())
-	if !mgr.isLatencyProbeDue(entry, now, 5*time.Minute, 1*time.Hour, []string{"example.com"}, 15*time.Second) {
-		t.Fatal("expected due=true when last latency attempt is stale")
+	if !mgr.isRegularLatencyProbeDue(entry, now, 5*time.Minute, 15*time.Second) {
+		t.Fatal("expected regular due=true when last latency attempt is stale")
 	}
 
 	entry.LastLatencyProbeAttempt.Store(now.Add(-1 * time.Minute).UnixNano())
 	entry.LastAuthorityLatencyProbeAttempt.Store(now.Add(-2 * time.Hour).UnixNano())
-	if !mgr.isLatencyProbeDue(entry, now, 5*time.Minute, 1*time.Hour, []string{"example.com"}, 15*time.Second) {
-		t.Fatal("expected due=true when authority attempt is stale")
+	if mgr.isRegularLatencyProbeDue(entry, now, 5*time.Minute, 15*time.Second) {
+		t.Fatal("expected regular due=false when last latency attempt is recent")
+	}
+	if !mgr.isAuthorityLatencyProbeDue(entry, now, 1*time.Hour, []string{"example.com"}, 15*time.Second) {
+		t.Fatal("expected authority due=true when authority attempt is stale")
+	}
+	if mgr.isAuthorityLatencyProbeDue(entry, now, 1*time.Hour, nil, 15*time.Second) {
+		t.Fatal("expected authority due=false without configured authorities")
 	}
 }
 
@@ -973,5 +998,482 @@ func TestParseCloudflareTrace_NoIP(t *testing.T) {
 	_, _, err := ParseCloudflareTrace(body)
 	if err == nil {
 		t.Fatal("expected error when ip field is missing")
+	}
+}
+
+// TestProbeLatency_FallbackTargetKeepsNodeHealthy verifies that a node failing
+// the primary latency target but reaching a fallback target stays healthy and
+// records latency for the fallback domain.
+func TestProbeLatency_FallbackTargetKeepsNodeHealthy(t *testing.T) {
+	pool := topology.NewGlobalNodePool(topology.PoolConfig{
+		MaxLatencyTableEntries: 16,
+		MaxConsecutiveFailures: func() int { return 3 },
+	})
+
+	hash := node.HashFromRawOptions([]byte(`{"type":"latency-fallback"}`))
+	pool.AddNodeFromSub(hash, []byte(`{"type":"latency-fallback"}`), "sub1")
+	entry, ok := pool.GetEntry(hash)
+	if !ok {
+		t.Fatal("entry not found")
+	}
+	storeOutbound(entry)
+	pool.RecordResult(hash, true)
+
+	const fallback = "https://fallback.example/probe"
+	mgr := NewProbeManager(ProbeConfig{
+		Pool: pool,
+		Fetcher: func(_ node.Hash, url string) (netutil.OutboundHTTPResult, error) {
+			if url == fallback {
+				return netutil.OutboundHTTPResult{StatusCode: 200, Latency: 80 * time.Millisecond}, nil
+			}
+			return netutil.OutboundHTTPResult{}, errors.New("primary target blocked")
+		},
+		LatencyTestURL:      func() string { return "https://www.gstatic.com/generate_204" },
+		LatencyFallbackURLs: func() []string { return []string{fallback} },
+	})
+
+	mgr.probeLatency(hash, entry, mgr.currentLatencyTestURLs())
+
+	if entry.FailureCount.Load() != 0 {
+		t.Fatalf("expected 0 failures, got %d", entry.FailureCount.Load())
+	}
+	if entry.IsCircuitOpen() {
+		t.Fatal("circuit should stay closed when a fallback target succeeded")
+	}
+	stats, ok := entry.LatencyTable.GetDomainStats("fallback.example")
+	if !ok {
+		t.Fatal("expected latency recorded for fallback domain")
+	}
+	if stats.Ewma != 80*time.Millisecond {
+		t.Fatalf("ewma: got %v, want %v", stats.Ewma, 80*time.Millisecond)
+	}
+}
+
+// TestProbeLatency_AllTargetsFailCountsOnce verifies that exhausting every
+// target records a single health failure, not one per target.
+func TestProbeLatency_AllTargetsFailCountsOnce(t *testing.T) {
+	pool := topology.NewGlobalNodePool(topology.PoolConfig{
+		MaxLatencyTableEntries: 16,
+		MaxConsecutiveFailures: func() int { return 3 },
+	})
+
+	hash := node.HashFromRawOptions([]byte(`{"type":"latency-all-fail"}`))
+	pool.AddNodeFromSub(hash, []byte(`{"type":"latency-all-fail"}`), "sub1")
+	entry, ok := pool.GetEntry(hash)
+	if !ok {
+		t.Fatal("entry not found")
+	}
+	storeOutbound(entry)
+
+	var attempts atomic.Int32
+	mgr := NewProbeManager(ProbeConfig{
+		Pool: pool,
+		Fetcher: func(_ node.Hash, _ string) (netutil.OutboundHTTPResult, error) {
+			attempts.Add(1)
+			return netutil.OutboundHTTPResult{}, errors.New("blocked")
+		},
+		LatencyTestURL:      func() string { return "https://primary.example/probe" },
+		LatencyFallbackURLs: func() []string { return []string{"https://fallback.example/probe"} },
+	})
+
+	mgr.probeLatency(hash, entry, mgr.currentLatencyTestURLs())
+
+	if got := attempts.Load(); got != 2 {
+		t.Fatalf("expected 2 target attempts, got %d", got)
+	}
+	if entry.FailureCount.Load() != 1 {
+		t.Fatalf("expected 1 failure for the whole probe, got %d", entry.FailureCount.Load())
+	}
+	if entry.HasLatency() {
+		t.Fatal("should not have latency when every target failed")
+	}
+}
+
+// TestProbeLatency_MedianSamples verifies that multiple samples record the
+// median rather than the last or first observation.
+func TestProbeLatency_MedianSamples(t *testing.T) {
+	pool := topology.NewGlobalNodePool(topology.PoolConfig{
+		MaxLatencyTableEntries: 16,
+		MaxConsecutiveFailures: func() int { return 3 },
+	})
+
+	hash := node.HashFromRawOptions([]byte(`{"type":"latency-median"}`))
+	pool.AddNodeFromSub(hash, []byte(`{"type":"latency-median"}`), "sub1")
+	entry, ok := pool.GetEntry(hash)
+	if !ok {
+		t.Fatal("entry not found")
+	}
+	storeOutbound(entry)
+
+	samples := []time.Duration{300 * time.Millisecond, 100 * time.Millisecond, 200 * time.Millisecond}
+	var calls atomic.Int32
+	mgr := NewProbeManager(ProbeConfig{
+		Pool: pool,
+		Fetcher: func(_ node.Hash, _ string) (netutil.OutboundHTTPResult, error) {
+			idx := int(calls.Add(1)) - 1
+			return netutil.OutboundHTTPResult{StatusCode: 204, Latency: samples[idx%len(samples)]}, nil
+		},
+		LatencyTestURL:      func() string { return "https://www.gstatic.com/generate_204" },
+		LatencyProbeSamples: func() int { return 3 },
+	})
+
+	mgr.probeLatency(hash, entry, mgr.currentLatencyTestURLs())
+
+	if got := calls.Load(); got != 3 {
+		t.Fatalf("expected 3 samples, got %d", got)
+	}
+	stats, ok := entry.LatencyTable.GetDomainStats("gstatic.com")
+	if !ok {
+		t.Fatal("expected gstatic.com latency entry")
+	}
+	if stats.Ewma != 200*time.Millisecond {
+		t.Fatalf("ewma: got %v, want median 200ms", stats.Ewma)
+	}
+}
+
+// TestProbeLatency_MinoritySamplesFail verifies the majority rule: two failed
+// samples out of three record a failure instead of a latency.
+func TestProbeLatency_MinoritySamplesFail(t *testing.T) {
+	pool := topology.NewGlobalNodePool(topology.PoolConfig{
+		MaxLatencyTableEntries: 16,
+		MaxConsecutiveFailures: func() int { return 3 },
+	})
+
+	hash := node.HashFromRawOptions([]byte(`{"type":"latency-minority"}`))
+	pool.AddNodeFromSub(hash, []byte(`{"type":"latency-minority"}`), "sub1")
+	entry, ok := pool.GetEntry(hash)
+	if !ok {
+		t.Fatal("entry not found")
+	}
+	storeOutbound(entry)
+
+	var calls atomic.Int32
+	mgr := NewProbeManager(ProbeConfig{
+		Pool: pool,
+		Fetcher: func(_ node.Hash, _ string) (netutil.OutboundHTTPResult, error) {
+			if calls.Add(1) == 1 {
+				return netutil.OutboundHTTPResult{StatusCode: 204, Latency: 50 * time.Millisecond}, nil
+			}
+			return netutil.OutboundHTTPResult{}, errors.New("timeout")
+		},
+		LatencyTestURL:      func() string { return "https://www.gstatic.com/generate_204" },
+		LatencyProbeSamples: func() int { return 3 },
+	})
+
+	mgr.probeLatency(hash, entry, mgr.currentLatencyTestURLs())
+
+	if entry.FailureCount.Load() != 1 {
+		t.Fatalf("expected 1 failure for minority success, got %d", entry.FailureCount.Load())
+	}
+	if entry.HasLatency() {
+		t.Fatal("minority success must not record latency")
+	}
+}
+
+// TestProbeEgress_RelayHandshakeFailureStillCountsLanding verifies that the
+// target-failure decoupling does not suppress relay-attributed failure
+// evidence for a landing node.
+func TestProbeEgress_RelayHandshakeFailureStillCountsLanding(t *testing.T) {
+	pool := topology.NewGlobalNodePool(topology.PoolConfig{
+		MaxLatencyTableEntries: 16,
+		MaxConsecutiveFailures: func() int { return 3 },
+	})
+
+	hash := node.HashFromRawOptions([]byte(`{"type":"egress-relay-fail"}`))
+	pool.AddNodeFromSub(hash, []byte(`{"type":"egress-relay-fail"}`), "sub1")
+	entry, ok := pool.GetEntry(hash)
+	if !ok {
+		t.Fatal("entry not found")
+	}
+	storeOutbound(entry)
+	pool.RecordResult(hash, true)
+
+	relayErr := &node.RelayError{
+		Hash:       node.HashFromRawOptions([]byte(`{"type":"relay"}`)),
+		Version:    1,
+		ServerDial: false,
+		Err:        errors.New("relay handshake failed"),
+	}
+	mgr := NewProbeManager(ProbeConfig{
+		Pool: pool,
+		Fetcher: func(_ node.Hash, _ string) (netutil.OutboundHTTPResult, error) {
+			return netutil.OutboundHTTPResult{}, relayErr
+		},
+	})
+
+	mgr.probeEgress(hash, entry)
+
+	if entry.FailureCount.Load() != 1 {
+		t.Fatalf("expected relay handshake failure to count for landing, got %d", entry.FailureCount.Load())
+	}
+}
+
+func TestEffectiveEgressInterval(t *testing.T) {
+	now := time.Now()
+	var entry node.NodeEntry
+
+	if got := effectiveEgressInterval(24*time.Hour, &entry, now); got != 24*time.Hour {
+		t.Fatalf("stable node interval: got %v, want 24h", got)
+	}
+
+	entry.NoteEgressChange(now.Add(-time.Minute))
+	if got := effectiveEgressInterval(24*time.Hour, &entry, now); got != time.Hour {
+		t.Fatalf("churny node interval: got %v, want 1h", got)
+	}
+	if got := effectiveEgressInterval(30*time.Minute, &entry, now); got != 15*time.Minute {
+		t.Fatalf("churny node half interval: got %v, want 15m", got)
+	}
+	if got := effectiveEgressInterval(4*time.Minute, &entry, now); got != 4*time.Minute {
+		t.Fatalf("short base interval must not grow: got %v, want 4m", got)
+	}
+
+	entry.NoteEgressChange(now.Add(-3 * time.Hour))
+	if got := effectiveEgressInterval(24*time.Hour, &entry, now); got != 24*time.Hour {
+		t.Fatalf("expired churn window: got %v, want 24h", got)
+	}
+}
+
+func TestProbeAuthority_SuccessRecordsLatency(t *testing.T) {
+	pool := topology.NewGlobalNodePool(topology.PoolConfig{
+		MaxLatencyTableEntries: 16,
+		MaxConsecutiveFailures: func() int { return 3 },
+		LatencyAuthorities:     func() []string { return []string{"gstatic.com"} },
+	})
+	hash := node.HashFromRawOptions([]byte(`{"type":"authority-ok"}`))
+	pool.AddNodeFromSub(hash, []byte(`{"type":"authority-ok"}`), "sub1")
+	entry, ok := pool.GetEntry(hash)
+	if !ok {
+		t.Fatal("entry not found")
+	}
+	storeOutbound(entry)
+
+	mgr := NewProbeManager(ProbeConfig{
+		Pool: pool,
+		Fetcher: func(_ node.Hash, _ string) (netutil.OutboundHTTPResult, error) {
+			return netutil.OutboundHTTPResult{StatusCode: 204, Latency: 30 * time.Millisecond}, nil
+		},
+		LatencyAuthorities: func() []string { return []string{"gstatic.com"} },
+	})
+
+	mgr.probeAuthority(hash, entry)
+
+	if entry.FailureCount.Load() != 0 {
+		t.Fatalf("expected 0 failures, got %d", entry.FailureCount.Load())
+	}
+	stats, ok := entry.LatencyTable.GetDomainStats("gstatic.com")
+	if !ok {
+		t.Fatal("expected gstatic.com latency entry")
+	}
+	if stats.Ewma != 30*time.Millisecond {
+		t.Fatalf("ewma: got %v, want 30ms", stats.Ewma)
+	}
+	if entry.LastAuthorityLatencyProbeAttempt.Load() == 0 || entry.LastLatencyProbeAttempt.Load() == 0 {
+		t.Fatal("successful authority probe should advance both attempt timestamps")
+	}
+}
+
+func TestProbeAuthority_TargetFailureOnlyAdvancesAuthorityAttempt(t *testing.T) {
+	pool := topology.NewGlobalNodePool(topology.PoolConfig{
+		MaxLatencyTableEntries: 16,
+		MaxConsecutiveFailures: func() int { return 3 },
+	})
+	hash := node.HashFromRawOptions([]byte(`{"type":"authority-fail"}`))
+	pool.AddNodeFromSub(hash, []byte(`{"type":"authority-fail"}`), "sub1")
+	entry, ok := pool.GetEntry(hash)
+	if !ok {
+		t.Fatal("entry not found")
+	}
+	storeOutbound(entry)
+	pool.RecordResult(hash, true)
+
+	mgr := NewProbeManager(ProbeConfig{
+		Pool: pool,
+		Fetcher: func(_ node.Hash, _ string) (netutil.OutboundHTTPResult, error) {
+			return netutil.OutboundHTTPResult{}, errors.New("authority target blocked")
+		},
+		LatencyAuthorities: func() []string { return []string{"gstatic.com"} },
+	})
+
+	mgr.probeAuthority(hash, entry)
+
+	if entry.FailureCount.Load() != 0 {
+		t.Fatalf("target-only failure must not count, got %d", entry.FailureCount.Load())
+	}
+	if entry.IsCircuitOpen() {
+		t.Fatal("circuit should stay closed")
+	}
+	if entry.LastAuthorityLatencyProbeAttempt.Load() == 0 {
+		t.Fatal("authority attempt timestamp should advance")
+	}
+	if entry.LastLatencyProbeAttempt.Load() != 0 {
+		t.Fatal("authority failure must not postpone the regular latency probe")
+	}
+	if entry.GetLastError() == "" {
+		t.Fatal("expected error to be recorded")
+	}
+	if entry.HasLatency() {
+		t.Fatal("failed authority probe should not record latency")
+	}
+}
+
+func TestAuthorityProbeURL(t *testing.T) {
+	cases := map[string]string{
+		"gstatic.com":            "https://www.gstatic.com/generate_204",
+		"github.com":             "https://github.com/robots.txt",
+		"custom.example":         "https://custom.example/",
+		"https://x.example/ping": "https://x.example/ping",
+		"//x.example/ping":       "https://x.example/ping",
+		"custom.example/health":  "https://custom.example/health",
+		"":                       "",
+	}
+	for authority, want := range cases {
+		if got := authorityProbeURL(authority); got != want {
+			t.Fatalf("authorityProbeURL(%q): got %q, want %q", authority, got, want)
+		}
+	}
+}
+
+func TestProbeAuthority_FullURLAdvancesAuthorityTimestamp(t *testing.T) {
+	pool := topology.NewGlobalNodePool(topology.PoolConfig{
+		MaxLatencyTableEntries: 16,
+		MaxConsecutiveFailures: func() int { return 3 },
+	})
+	hash := node.HashFromRawOptions([]byte(`{"type":"authority-url"}`))
+	pool.AddNodeFromSub(hash, []byte(`{"type":"authority-url"}`), "sub1")
+	entry, ok := pool.GetEntry(hash)
+	if !ok {
+		t.Fatal("entry not found")
+	}
+	storeOutbound(entry)
+
+	mgr := NewProbeManager(ProbeConfig{
+		Pool: pool,
+		Fetcher: func(_ node.Hash, _ string) (netutil.OutboundHTTPResult, error) {
+			return netutil.OutboundHTTPResult{StatusCode: 200, Latency: 25 * time.Millisecond}, nil
+		},
+		LatencyAuthorities: func() []string { return []string{"https://x.example/health"} },
+	})
+
+	mgr.probeAuthority(hash, entry)
+
+	if entry.LastAuthorityLatencyProbeAttempt.Load() == 0 {
+		t.Fatal("full-URL authority success should advance the authority timestamp")
+	}
+	if _, ok := entry.LatencyTable.GetDomainStats("x.example"); !ok {
+		t.Fatal("expected latency recorded for the full-URL authority domain")
+	}
+}
+
+func TestProbeMedia_StoresTagsAndAttempt(t *testing.T) {
+	pool := topology.NewGlobalNodePool(topology.PoolConfig{
+		MaxLatencyTableEntries: 16,
+		MaxConsecutiveFailures: func() int { return 3 },
+	})
+	hash := node.HashFromRawOptions([]byte(`{"type":"media-ok"}`))
+	pool.AddNodeFromSub(hash, []byte(`{"type":"media-ok"}`), "sub1")
+	entry, ok := pool.GetEntry(hash)
+	if !ok {
+		t.Fatal("entry not found")
+	}
+	storeOutbound(entry)
+
+	mgr := NewProbeManager(ProbeConfig{
+		Pool:           pool,
+		MediaCheck:     func() bool { return true },
+		MediaPlatforms: func() []string { return []string{"openai", "netflix"} },
+		MediaFetcher: func(_ node.Hash, url, _ string) (netutil.OutboundHTTPResult, error) {
+			switch {
+			case strings.HasPrefix(url, "https://api.openai.com/compliance"):
+				return netutil.OutboundHTTPResult{StatusCode: 200, Body: []byte(`{}`)}, nil
+			case strings.HasPrefix(url, "https://chat.openai.com/cdn-cgi/trace"):
+				return netutil.OutboundHTTPResult{StatusCode: 200, Body: []byte("loc=US\n")}, nil
+			case strings.HasPrefix(url, "https://api.fast.com/netflix/speedtest"):
+				return netutil.OutboundHTTPResult{StatusCode: 200, Body: []byte(`{"targets":[{"location":{"country":"JP"}}]}`)}, nil
+			default:
+				return netutil.OutboundHTTPResult{}, errors.New("unexpected url " + url)
+			}
+		},
+	})
+
+	mgr.probeMedia(hash, entry)
+
+	tags := entry.GetMediaTags()
+	if tags["openai"] != "GPT-US" || tags["netflix"] != "NF-JP" {
+		t.Fatalf("media tags: got %#v", tags)
+	}
+	if entry.LastMediaProbeAttempt.Load() == 0 {
+		t.Fatal("media attempt timestamp should advance")
+	}
+	if entry.FailureCount.Load() != 0 {
+		t.Fatalf("media probe must not affect health, failures=%d", entry.FailureCount.Load())
+	}
+}
+
+func TestProbeMedia_NetworkFailureKeepsPreviousTags(t *testing.T) {
+	pool := topology.NewGlobalNodePool(topology.PoolConfig{
+		MaxLatencyTableEntries: 16,
+		MaxConsecutiveFailures: func() int { return 3 },
+	})
+	hash := node.HashFromRawOptions([]byte(`{"type":"media-stale"}`))
+	pool.AddNodeFromSub(hash, []byte(`{"type":"media-stale"}`), "sub1")
+	entry, ok := pool.GetEntry(hash)
+	if !ok {
+		t.Fatal("entry not found")
+	}
+	storeOutbound(entry)
+	entry.SetMediaTags(map[string]string{"openai": "GPT-JP"}, time.Now().Add(-time.Hour))
+
+	mgr := NewProbeManager(ProbeConfig{
+		Pool:           pool,
+		MediaCheck:     func() bool { return true },
+		MediaPlatforms: func() []string { return []string{"openai"} },
+		MediaFetcher: func(_ node.Hash, _, _ string) (netutil.OutboundHTTPResult, error) {
+			return netutil.OutboundHTTPResult{}, errors.New("dial failed")
+		},
+	})
+
+	mgr.probeMedia(hash, entry)
+
+	if got := entry.GetMediaTags()["openai"]; got != "GPT-JP" {
+		t.Fatalf("previous tags should survive all-network-failure, got %q", got)
+	}
+	if entry.LastMediaProbeAttempt.Load() == 0 {
+		t.Fatal("media attempt timestamp should advance even on failure")
+	}
+}
+
+func TestProbeTaskQueue_LowPriorityMakesProgress(t *testing.T) {
+	task := func(kind probeTaskKind) probeTask {
+		return probeTask{key: probeTaskKey{hash: node.Hash{}, kind: kind}}
+	}
+
+	// While higher-priority work is pending, the low queue is chosen when the
+	// selector says so.
+	q := newProbeTaskQueue(4, 4, 4, func() bool { return false }, func() bool { return true })
+	if !q.Enqueue(task(probeTaskKindEgress), probePriorityHigh) {
+		t.Fatal("enqueue high")
+	}
+	if !q.Enqueue(task(probeTaskKindLatency), probePriorityNormal) {
+		t.Fatal("enqueue normal")
+	}
+	if !q.Enqueue(task(probeTaskKindMedia), probePriorityLow) {
+		t.Fatal("enqueue low")
+	}
+	got, ok := q.Dequeue()
+	if !ok || got.key.kind != probeTaskKindMedia {
+		t.Fatalf("first dequeue: got %v, want low media task", got.key.kind)
+	}
+
+	// Without the selector, high/normal drain before low.
+	q = newProbeTaskQueue(4, 4, 4, func() bool { return false }, func() bool { return false })
+	q.Enqueue(task(probeTaskKindEgress), probePriorityHigh)
+	q.Enqueue(task(probeTaskKindLatency), probePriorityNormal)
+	q.Enqueue(task(probeTaskKindMedia), probePriorityLow)
+	want := []probeTaskKind{probeTaskKindEgress, probeTaskKindLatency, probeTaskKindMedia}
+	for i, kind := range want {
+		got, ok := q.Dequeue()
+		if !ok || got.key.kind != kind {
+			t.Fatalf("dequeue[%d]: got %v, want %v", i, got.key.kind, kind)
+		}
 	}
 }
