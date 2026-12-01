@@ -63,7 +63,7 @@ func testDeferredRelayErrorFeedback(t *testing.T, cause error) {
 	if !errors.Is(result.upstreamErr, cause) || result.proxyErr != classifyUpstreamError(cause) {
 		t.Fatalf("result: %+v", result)
 	}
-	prepared.session.recordResult(result.netOK, result.upstreamErr)
+	prepared.session.recordResult(result.netOK, result.upstreamErr, result.clientSide)
 	select {
 	case f := <-recorder.events:
 		if errors.Is(cause, routing.ErrNoAvailableRelay) || f.Result == nil || *f.Result || !errors.Is(f.Err, cause) {

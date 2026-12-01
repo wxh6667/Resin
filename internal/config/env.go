@@ -50,6 +50,8 @@ type EnvConfig struct {
 	ProxyTransportMaxIdleConnsPerHost               int
 	ProxyTransportIdleConnTimeout                   time.Duration
 	ProxyBypassRules                                []string
+	TunnelFirstByteTimeout                          time.Duration
+	ConnectDialRetries                              int
 
 	// Request log
 	RequestLogQueueSize           int
@@ -138,6 +140,8 @@ func LoadEnvConfig() (*EnvConfig, error) {
 	cfg.ProxyTransportMaxIdleConns = envInt("RESIN_PROXY_TRANSPORT_MAX_IDLE_CONNS", 1024, &errs)
 	cfg.ProxyTransportMaxIdleConnsPerHost = envInt("RESIN_PROXY_TRANSPORT_MAX_IDLE_CONNS_PER_HOST", 64, &errs)
 	cfg.ProxyTransportIdleConnTimeout = envDuration("RESIN_PROXY_TRANSPORT_IDLE_CONN_TIMEOUT", 90*time.Second, &errs)
+	cfg.TunnelFirstByteTimeout = envDuration("RESIN_TUNNEL_FIRST_BYTE_TIMEOUT", 30*time.Second, &errs)
+	cfg.ConnectDialRetries = envInt("RESIN_CONNECT_DIAL_RETRIES", 1, &errs)
 	cfg.ProxyBypassRules = envDelimitedStringSlice("RESIN_PROXY_BYPASS", []string{})
 
 	// --- Request log ---
@@ -311,6 +315,12 @@ func LoadEnvConfig() (*EnvConfig, error) {
 	validatePositive("RESIN_PROXY_TRANSPORT_MAX_IDLE_CONNS_PER_HOST", cfg.ProxyTransportMaxIdleConnsPerHost, &errs)
 	if cfg.ProxyTransportIdleConnTimeout <= 0 {
 		errs = append(errs, "RESIN_PROXY_TRANSPORT_IDLE_CONN_TIMEOUT must be positive")
+	}
+	if cfg.TunnelFirstByteTimeout < 0 {
+		errs = append(errs, "RESIN_TUNNEL_FIRST_BYTE_TIMEOUT must be non-negative (0 disables)")
+	}
+	if cfg.ConnectDialRetries < 0 || cfg.ConnectDialRetries > 3 {
+		errs = append(errs, "RESIN_CONNECT_DIAL_RETRIES must be between 0 and 3")
 	}
 	if cfg.ProxyTransportMaxIdleConnsPerHost > cfg.ProxyTransportMaxIdleConns {
 		errs = append(

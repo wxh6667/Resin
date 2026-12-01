@@ -1089,6 +1089,47 @@ func TestProbeLatency_AllTargetsFailCountsOnce(t *testing.T) {
 	}
 }
 
+func TestProbeLatency_CircuitOpenFailureDoesNotChurnFailureCount(t *testing.T) {
+	pool := topology.NewGlobalNodePool(topology.PoolConfig{
+		MaxLatencyTableEntries: 16,
+		MaxConsecutiveFailures: func() int { return 3 },
+	})
+	hash := node.HashFromRawOptions([]byte(`{"type":"latency-open-fail"}`))
+	pool.AddNodeFromSub(hash, []byte(`{"type":"latency-open-fail"}`), "sub1")
+	entry, ok := pool.GetEntry(hash)
+	if !ok {
+		t.Fatal("entry not found")
+	}
+	storeOutbound(entry)
+	for range 3 {
+		pool.RecordResult(hash, false)
+	}
+	if !entry.IsCircuitOpen() {
+		t.Fatal("expected circuit open before probe")
+	}
+	before := entry.FailureCount.Load()
+
+	mgr := NewProbeManager(ProbeConfig{
+		Pool: pool,
+		Fetcher: func(_ node.Hash, _ string) (netutil.OutboundHTTPResult, error) {
+			return netutil.OutboundHTTPResult{}, errors.New("still blocked")
+		},
+		LatencyTestURL: func() string { return "https://www.gstatic.com/generate_204" },
+	})
+
+	mgr.probeLatency(hash, entry, mgr.currentLatencyTestURLs())
+
+	if !entry.IsCircuitOpen() {
+		t.Fatal("circuit must stay open after a failed probe")
+	}
+	if got := entry.FailureCount.Load(); got != before {
+		t.Fatalf("failure count churned: got %d, want %d", got, before)
+	}
+	if entry.LastLatencyProbeAttempt.Load() == 0 {
+		t.Fatal("probe attempt timestamp should still advance")
+	}
+}
+
 // TestProbeLatency_MedianSamples verifies that multiple samples record the
 // median rather than the last or first observation.
 func TestProbeLatency_MedianSamples(t *testing.T) {

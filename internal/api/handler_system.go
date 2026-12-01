@@ -32,6 +32,8 @@ type systemEnvConfigResponse struct {
 	ProxyTransportMaxIdleConnsPerHost               int             `json:"proxy_transport_max_idle_conns_per_host"`
 	ProxyTransportIdleConnTimeout                   config.Duration `json:"proxy_transport_idle_conn_timeout"`
 	ProxyBypassRules                                []string        `json:"proxy_bypass_rules"`
+	TunnelFirstByteTimeout                          config.Duration `json:"tunnel_first_byte_timeout"`
+	ConnectDialRetries                              int             `json:"connect_dial_retries"`
 	RequestLogQueueSize                             int             `json:"request_log_queue_size"`
 	RequestLogQueueFlushBatchSize                   int             `json:"request_log_queue_flush_batch_size"`
 	RequestLogQueueFlushInterval                    config.Duration `json:"request_log_queue_flush_interval"`
@@ -131,6 +133,8 @@ func systemEnvConfigSnapshot(envCfg *config.EnvConfig) *systemEnvConfigResponse 
 		ProxyTransportMaxIdleConnsPerHost:               envCfg.ProxyTransportMaxIdleConnsPerHost,
 		ProxyTransportIdleConnTimeout:                   config.Duration(envCfg.ProxyTransportIdleConnTimeout),
 		ProxyBypassRules:                                append([]string(nil), envCfg.ProxyBypassRules...),
+		TunnelFirstByteTimeout:                          config.Duration(envCfg.TunnelFirstByteTimeout),
+		ConnectDialRetries:                              envCfg.ConnectDialRetries,
 		RequestLogQueueSize:                             envCfg.RequestLogQueueSize,
 		RequestLogQueueFlushBatchSize:                   envCfg.RequestLogQueueFlushBatchSize,
 		RequestLogQueueFlushInterval:                    config.Duration(envCfg.RequestLogQueueFlushInterval),

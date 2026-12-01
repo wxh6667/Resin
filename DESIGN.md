@@ -179,10 +179,11 @@ URL 不允许包含查询部分与 ? 字符。
 | 场景 | HTTP Code | X-Resin-Error | 说明 |
 |------|-----------|---------------|------|
 | 无健康且协议兼容的链式代理线路节点 | 503 Service Unavailable | `NO_AVAILABLE_RELAY` | 已选中落地节点，但无法为本次底层拨号选择线路。不回退直连，不增加落地失败计数。 |
-| Dial 上游失败（HTTP 正向代理 CONNECT） | 502 Bad Gateway | `UPSTREAM_CONNECT_FAILED` | 通过节点拨号连接目标失败（连接被拒、网络不可达等），提交本次出站版本的失败反馈。 |
+| Dial 上游失败（HTTP 正向代理 CONNECT） | 502 Bad Gateway | `UPSTREAM_CONNECT_FAILED` | 通过节点拨号连接目标失败（连接被拒、网络不可达等），提交本次出站版本的失败反馈。启用 `RESIN_CONNECT_DIAL_RETRIES` 时会在返回错误前换节点重试。 |
 | 上游连接超时 | 504 Gateway Timeout | `UPSTREAM_TIMEOUT` | 连接上游或等待上游响应超时，提交本次出站版本的失败反馈。 |
 | 上游请求失败（HTTP 正向代理 HTTP） | 502 Bad Gateway | `UPSTREAM_REQUEST_FAILED` | 通过节点转发 HTTP 请求失败（如读写错误），提交本次出站版本的失败反馈。 |
 | 上游请求失败（反向代理） | 502 Bad Gateway | `UPSTREAM_REQUEST_FAILED` | 反向代理通过 `httputil.ReverseProxy` 的 `ErrorHandler` 回调捕获上游错误，提交本次出站版本的失败反馈。 |
+| 隧道复制阶段客户端主动断开 | 无（隧道已建立） | `CLIENT_DISCONNECTED` | 仅记录请求日志，不提交节点失败反馈。区分“写客户端失败/读客户端失败”与“读上游失败/写上游失败”，避免客户端断流误熔断健康节点。 |
 
 ### SOCKS5 协议返回
 
@@ -201,6 +202,8 @@ SOCKS5 正向代理只支持 SOCKS5 `CONNECT`。它使用标准 SOCKS5 / RFC1929
 * HTTP 正向代理的 `CONNECT` 请求在成功建立隧道后，返回 `HTTP/1.1 200 Connection Established`。
 * SOCKS5 正向代理在成功建立隧道后，返回标准 SOCKS5 success reply（`REP=0x00`）。
 * 两种隧道在成功建立后，Resin 都不再介入更高层协议语义，连接进入双向 TCP 转发。隧道建立后的网络错误不会再生成 HTTP 响应或新的 SOCKS5 reply；连接将直接中断。
+* 隧道已转发客户端数据但上游在 `RESIN_TUNNEL_FIRST_BYTE_TIMEOUT` 内没有任何字节时，主动关闭连接并按 `connect_no_ingress_traffic` 记录失败，避免半死节点长期挂住连接。
+* 隧道复制错误按方向归因：写客户端失败或读客户端失败记为 `CLIENT_DISCONNECTED`，不计节点失败；读上游失败或写上游失败才提交节点失败反馈。TCP 重试仅发生在拨号阶段（尚未向客户端发送成功回复、尚未转发数据），因此对所有协议安全。
 * 若 `NO_AVAILABLE_RELAY` 延迟到隧道复制阶段才返回，同样只关闭隧道并记录该错误，不再改写已发出的成功回复，也不增加落地失败计数。
 
 ### 错误响应示例
@@ -492,7 +495,8 @@ Resin 使用计数器熔断机制保护系统稳定性。
 #### 主动探测的并发控制
 ProbeManager 采用 **双优先级队列 + 固定 worker 池** 的调度模型：
 * **执行**：定期扫描器只负责把待探测节点入队；固定数量 worker 异步消费并执行探测。
-* **优先级**：支持高/普通双队列。高队列非空时仍有 10% 概率抽取普通队列，避免普通任务长期饥饿。
+* **优先级**：支持高/普通双队列。高队列非空时仍有 10% 概率抽取普通队列，避免普通任务长期饥饿。当前可路由节点的延迟/权威探测、新节点出口探测、链式恢复与即时探测走高级队列，避免被数万熔断节点的周期重试堵住；熔断节点的周期探测走普通队列。
+* **熔断节点反馈**：已熔断节点再次探测失败时只推进尝试时间与错误信息，不再累加 `FailureCount`，避免死节点池反复触发状态写入；成功探测仍立即恢复并输出恢复日志。熔断节点的周期失败日志被抑制，状态迁移与指标仍完整记录。
 * **限流**：异步并发由 worker 数量决定；同步探测接口（需要立即返回结果）不走异步队列限流路径。
 
 某种底层传输的全局线路候选从空变为可用时，将等待中的链式落地加入探测队列，尽快恢复可用性。队列未接收的任务由周期扫描重试。
@@ -569,24 +573,29 @@ Resin 内置了 GeoIP 服务，用于支持 Platform 的 RegionFilters 功能。
 
 
 ### 随机路由算法
-随机模式采用 **P2C** 算法，结合延迟与负载进行加权选择。
+随机模式采用 **采样评分**：每次请求随机抽取一小批候选节点，优先使用最近探测成功的节点，
+再按综合评分取优，最后在最优档内随机。
 
 #### 选择流程
 若可路由集合为空：路由失败。
 若可路由集合大小为 1，直接选择。
 若可路由集合大小 >= 2：
-3. 从 Platform 的可路由集合中随机挑选两个候选节点。
-4. 比较两个候选节点的**综合评分**，选择评分较低者。
+1. 从 Platform 的可路由集合中随机抽取至多 8 个不同候选；集合本身不足 8 个时全量评分，
+   避免随机漏掉仅有的新鲜节点。
+2. 按探测新鲜度分层：30 秒内有成功延迟采样 > 5 分钟内 > 1 小时内 > 无样本。
+   只在最新的一层非空候选里继续选择，因此刚探测通过的节点会优先于很久没探测的节点。
+3. 在该层内计算每个候选的**综合评分**，升序排序后取前 2 名。
+4. 在前 2 名中均匀随机选一个，既偏向高质量节点，又保留请求间的分散。
 5. 我们信任 Platform 的可路由集合，不进行额外的节点可用性检查。当可路由集合大小为 0，路由失败，拒绝请求。
 
 #### 综合评分公式
 - **LeaseCount**：该节点出口 IP 在当前 Platform 被多少个活跃租约占用。从 IPLoadStats 获取。
-- **Latency**：节点到目标域名的加权移动平均延迟（TD-EWMA），从节点的 LatencyTable 属性获取。
-	- 如果这次要访问的目标站点在两个节点的 LatencyTable 中**都有记录**，且记录在 P2CLatencyWindow 时间内，两个节点的 Latency 值取 LatencyTable[目标站点]。
-	- 否则，找到两个节点的 LatencyTable **共同都有**，且在 P2CLatencyWindow 时间内的权威站点，计算这些权威站点的平均延迟作为 Latency。
-	- 如果上面都不满足，两个节点的 Latency 都为空。
+- **Latency**：节点自身的加权移动平均延迟（TD-EWMA），从节点的 LatencyTable 属性获取，按以下顺序取第一个可用的：
+	1. 目标站点在该节点 LatencyTable 中的记录，且在 P2CLatencyWindow 时间内。
+	2. 该节点 LatencyTable 中、在 P2CLatencyWindow 时间内的权威站点样本的平均延迟。
+	3. 无可用延迟。
 
-> 也就是说，只在“两个候选都能算出同口径延迟”时，才用延迟比。只要不是共同可比（例如只有一个节点有数据），就把两者 Latency 视为空。
+> 每个候选独立计算自己的 Latency，不再要求两个候选“共同可比”。这样即使一个节点没有目标站点或共同权威样本，也能用自身的权威平均延迟参与比较，不会因为缺少同口径数据而退化成纯租约数比较。
 
 如果 Latency 为空，那么 $\text{Score} = \text{LeaseCount}$
 如果 Latency 不为空，Score 取决于 Platform 的配置：
@@ -2473,6 +2482,8 @@ GeoIP 与订阅的下载都有错误重试的需求。
   * 支持：`local`、`udp://host[:port]`、`tcp://host[:port]`、`tls://host[:port]?sni=name`、`quic://host[:port]?sni=name`、`https://host[:port][/path]?sni=name&bootstrap=local`、`h3://host[:port][/path]?sni=name&bootstrap=local`。
   * 默认端口由传输类型决定：UDP/TCP 为 53，DoT/DoQ 为 853，DoH/H3 为 443；DoH/H3 默认路径为 `/dns-query`。
 * `RESIN_PROXY_BYPASS`：不走代理节点的目标规则，默认空。用分号、逗号或换行分隔；命中规则的 HTTP 正向代理、SOCKS5 正向代理与反向代理请求会由 Resin 本机直连目标。支持精确主机、`*`/`?` 通配符、CIDR 网段与 `<local>`（无点号本地域名），例如 `localhost;127.*;10.*;172.16.0.0/12;192.168.*;<local>`。
+* `RESIN_TUNNEL_FIRST_BYTE_TIMEOUT`：CONNECT/SOCKS5 隧道在已转发客户端数据后，等待上游首个响应字节的超时。超时后主动断开隧道并按 `connect_no_ingress_traffic` 记录失败，避免半死节点长期挂住连接。默认 "30s"，设为 "0" 关闭。
+* `RESIN_CONNECT_DIAL_RETRIES`：CONNECT/SOCKS5 拨号失败后换节点重试的次数。默认 1（最多 3，0 关闭）。重试优先选择同出口 IP 的其它健康节点以保持粘性；没有同 IP 候选时按正常路由换节点并更新该账号的粘性租约。
 
 日志相关配置：
 * `RESIN_REQUEST_LOG_QUEUE_SIZE`：日志写入队列大小。至少是 RESIN_REQUEST_LOG_QUEUE_FLUSH_BATCH_SIZE 的两倍。默认 8192。
@@ -2541,8 +2552,8 @@ Resin 支持通过 API (`PATCH /system/config`) 动态调整大部分全局运�
 * `LatencyTestURL`: 主动延迟探测的目标 URL。默认 `https://www.gstatic.com/generate_204`。一定属于 LatencyAuthorities 之一。如果不属于就加入。
 * `LatencyAuthorities`: 权威域名列表。默认 `["gstatic.com", "google.com", "cloudflare.com", "github.com"]`。
 
-#### P2C 选路设置
-* `P2CLatencyWindow`: 在 P2C 选路时，仅考虑该时间窗口内更新过的延迟数据。默认 10 分钟。
+#### 选路延迟设置
+* `P2CLatencyWindow`: 随机路由评分与线路 P2C 选路只考虑该时间窗口内更新过的延迟数据。默认 10 分钟。
 * `LatencyDecayWindow`: TD-EWMA 算法的时间衰减窗口。默认 10 分钟。
 
 #### 持久化设置

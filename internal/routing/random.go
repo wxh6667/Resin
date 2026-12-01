@@ -3,6 +3,7 @@ package routing
 import (
 	"errors"
 	"math/rand/v2"
+	"sort"
 	"sync"
 	"time"
 
@@ -12,13 +13,46 @@ import (
 
 var ErrNoAvailableNodes = errors.New("no available nodes")
 
+const (
+	// randomRouteSampleSize is how many distinct nodes one random route
+	// samples before scoring. A wider cohort keeps the pick random while
+	// making it very unlikely to land on a slow node.
+	randomRouteSampleSize = 8
+	// randomRouteTopBand is how many of the best-scored candidates are
+	// eligible for the final uniform pick. The band keeps successive
+	// requests spread across good nodes instead of pinning one.
+	randomRouteTopBand = 2
+	// randomRoutePickAttempts bounds duplicate re-picks per sample slot.
+	randomRoutePickAttempts = 4
+)
+
+// randomRouteFreshTiers is the freshness ladder used to prefer recently
+// probed nodes. A node with a successful latency sample inside the first
+// window is preferred over any node without one; the fallback windows keep
+// the pool from emptying when the probe cycle is slower than the first tier.
+var randomRouteFreshTiers = [...]time.Duration{
+	30 * time.Second,
+	5 * time.Minute,
+	time.Hour,
+}
+
 var randomRouteRNGPool = sync.Pool{
 	New: func() any {
 		return rand.New(rand.NewPCG(rand.Uint64(), rand.Uint64()))
 	},
 }
 
-// randomRoute selects a routable node using P2C with latency/load scoring.
+// randomRoute samples a small cohort from the platform's routable view and
+// picks uniformly among the best-scored candidates. Compared with pairwise
+// P2C, the wider cohort is far less likely to select a slow node, while the
+// final band keeps decisions random and load spread.
+//
+// Candidates are first bucketed by probe freshness: a node with a successful
+// latency sample in the last 30s beats any node without one. The 5-minute and
+// 1-hour fallbacks keep the pool populated when the probe cycle is slower than
+// the first tier. Within the freshest non-empty bucket the configured
+// latency/load policy score applies.
+//
 // It intentionally trusts Platform.View as the routable source of truth and
 // does not do extra pool scans/availability validation on the hot path.
 // Post-pick race handling (node removed right after selection) is handled by
@@ -30,6 +64,7 @@ func randomRoute(
 	targetDomain string,
 	authorities []string,
 	p2cWindow time.Duration,
+	exclude map[node.Hash]struct{},
 ) (node.Hash, error) {
 	view := plat.View()
 	size := view.Size()
@@ -40,55 +75,105 @@ func randomRoute(
 	rng := randomRouteRNGPool.Get().(*rand.Rand)
 	defer randomRouteRNGPool.Put(rng)
 
-	pick := func() (node.Hash, bool) {
-		return view.RandomPick(rng)
-	}
-
-	// Pick 1st candidate.
-	h1, ok1 := pick()
-	if !ok1 {
-		return node.Zero, ErrNoAvailableNodes
-	}
-
-	// If view has one node, use it directly.
 	if size == 1 {
-		return h1, nil
+		h, ok := view.RandomPick(rng)
+		if !ok || isExcluded(exclude, h) {
+			return node.Zero, ErrNoAvailableNodes
+		}
+		return h, nil
 	}
 
-	// Pick 2nd candidate; best-effort to make it distinct.
-	h2, ok2 := pick()
-	if !ok2 {
-		return h1, nil
+	sampleSize := randomRouteSampleSize
+	if size < sampleSize {
+		sampleSize = size
 	}
-	if h2 == h1 {
-		for i := 0; i < 3; i++ {
-			candidate, ok := pick()
+	now := time.Now()
+	candidates := make([]routeCandidate, 0, sampleSize)
+	collect := func(h node.Hash) {
+		if isExcluded(exclude, h) {
+			return
+		}
+		entry, _ := pool.GetEntry(h)
+		latency, tier := candidateLatency(entry, targetDomain, authorities, now, p2cWindow)
+		candidates = append(candidates, routeCandidate{
+			h:     h,
+			tier:  tier,
+			score: calculateScore(h, latency, plat, stats, pool),
+		})
+	}
+	if size <= sampleSize {
+		// Small pools are scored exhaustively: random sampling could miss
+		// the only fresh node and hand the request to a stale one.
+		view.Range(func(h node.Hash) bool {
+			collect(h)
+			return true
+		})
+	} else {
+		seen := make(map[node.Hash]struct{}, sampleSize)
+		for attempts := 0; len(candidates) < sampleSize && attempts < sampleSize*randomRoutePickAttempts; attempts++ {
+			h, ok := view.RandomPick(rng)
 			if !ok {
 				break
 			}
-			if candidate != h1 {
-				h2 = candidate
-				break
+			if _, dup := seen[h]; dup {
+				continue
 			}
-		}
-		if h2 == h1 {
-			return h1, nil
+			seen[h] = struct{}{}
+			collect(h)
 		}
 	}
-
-	// Determine effective latency for comparison.
-	lat1, lat2 := compareLatencies(h1, h2, pool, targetDomain, authorities, p2cWindow)
-
-	// Calculate scores.
-	s1 := calculateScore(h1, lat1, plat, stats, pool)
-	s2 := calculateScore(h2, lat2, plat, stats, pool)
-
-	// Lower score is better.
-	selected := h2 // favor h2 on tie
-	if s1 < s2 {
-		selected = h1
+	if len(candidates) == 0 {
+		return node.Zero, ErrNoAvailableNodes
 	}
-	return selected, nil
+
+	bestTier := candidates[0].tier
+	for _, candidate := range candidates[1:] {
+		if candidate.tier < bestTier {
+			bestTier = candidate.tier
+		}
+	}
+	band := make([]routeCandidate, 0, randomRouteTopBand)
+	for _, candidate := range candidates {
+		if candidate.tier == bestTier {
+			band = append(band, candidate)
+		}
+	}
+	sort.SliceStable(band, func(i, j int) bool { return band[i].score < band[j].score })
+	if len(band) > randomRouteTopBand {
+		band = band[:randomRouteTopBand]
+	}
+	return band[rng.IntN(len(band))].h, nil
+}
+
+type routeCandidate struct {
+	h     node.Hash
+	tier  int
+	score float64
+}
+
+// candidateLatency returns the candidate's own recent latency and the
+// freshness tier it came from. Lower tier = fresher successful probe; a tier
+// of len(tiers) means no recent sample at all.
+func candidateLatency(
+	entry *node.NodeEntry,
+	target string,
+	authorities []string,
+	now time.Time,
+	fallbackWindow time.Duration,
+) (time.Duration, int) {
+	tiers := randomRouteFreshTiers[:]
+	if fallbackWindow > tiers[len(tiers)-1] {
+		tiers = append(tiers, fallbackWindow)
+	}
+	for tier, window := range tiers {
+		if latency, ok := lookupRecentDomainLatency(entry, target, now, window); ok {
+			return latency, tier
+		}
+		if latency, ok := averageRecentAuthorityLatency(entry, authorities, now, window); ok {
+			return latency, tier
+		}
+	}
+	return 0, len(tiers)
 }
 
 // compareLatencies determines the latency values for h1 and h2.

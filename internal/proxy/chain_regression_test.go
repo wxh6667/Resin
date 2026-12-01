@@ -45,7 +45,7 @@ func TestResolveRejectsModeChangeAfterRouteSelection(t *testing.T) {
 		entry.Outbound.Store(&ob)
 		return "node"
 	}})
-	if _, err := resolveRoutedOutbound(router, env.pool, "plat", "", "example.com:443"); err != ErrNoAvailableNodes {
+	if _, err := resolveRoutedOutbound(router, env.pool, "plat", "", "example.com:443", nil); err != ErrNoAvailableNodes {
 		t.Fatalf("new mode silently replaced the selected route: %v", err)
 	}
 }

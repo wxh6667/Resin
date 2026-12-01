@@ -76,7 +76,7 @@ func TestDeferredNoRelayDoesNotTripLandingCircuit(t *testing.T) {
 		t.Fatalf("NoRelay produced health feedback: %+v", f)
 	case <-time.After(20 * time.Millisecond):
 	}
-	prepared.session.recordResult(result.netOK, result.upstreamErr)
+	prepared.session.recordResult(result.netOK, result.upstreamErr, result.clientSide)
 	if entry.FailureCount.Load() != 0 || entry.IsCircuitOpen() {
 		t.Fatal("NoRelay tripped the landing circuit")
 	}

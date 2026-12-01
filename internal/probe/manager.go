@@ -120,6 +120,12 @@ const (
 	egressChurnWindow     = 2 * time.Hour
 	egressFastIntervalMax = time.Hour
 	egressFastIntervalMin = 5 * time.Minute
+
+	// healthyLatencyProbeInterval keeps currently routable nodes fresh enough
+	// for the 30-second routing tier. Circuit-open nodes keep the configured
+	// MaxLatencyTestInterval: the live pool is small, while re-probing tens of
+	// thousands of dead nodes every 30 seconds would be pure load.
+	healthyLatencyProbeInterval = 30 * time.Second
 )
 
 // defaultAuthorityProbeURLs maps the built-in authority domains to a target
@@ -419,13 +425,13 @@ func (m *ProbeManager) Stop() {
 // TriggerImmediateEgressProbe enqueues an async egress probe for a node.
 // Caller returns immediately.
 func (m *ProbeManager) TriggerImmediateEgressProbe(hash node.Hash) {
-	m.enqueueProbe(hash, probeTaskKindEgress, probePriorityNormal)
+	m.enqueueProbe(hash, probeTaskKindEgress, probePriorityHigh)
 }
 
 // TriggerImmediateLatencyProbe enqueues an async latency probe for a node.
 // Caller returns immediately.
 func (m *ProbeManager) TriggerImmediateLatencyProbe(hash node.Hash) {
-	m.enqueueProbe(hash, probeTaskKindLatency, probePriorityNormal)
+	m.enqueueProbe(hash, probeTaskKindLatency, probePriorityHigh)
 }
 
 // TriggerImmediateMediaProbe enqueues an async media-unlock probe for a node
@@ -475,10 +481,10 @@ func (m *ProbeManager) TriggerChainRecovery() {
 		if entry.RoutingRole() == node.RoleChain && (entry.IsCircuitOpen() || !entry.HasOutbound()) {
 			// A saturated queue must not postpone recovery until the long probe
 			// interval. Keep rejected work eligible for the next periodic scan.
-			if !m.enqueueProbe(hash, probeTaskKindEgress, probePriorityNormal) {
+			if !m.enqueueProbe(hash, probeTaskKindEgress, probePriorityHigh) {
 				entry.LastEgressUpdateAttempt.Store(0)
 			}
-			if !m.enqueueProbe(hash, probeTaskKindLatency, probePriorityNormal) {
+			if !m.enqueueProbe(hash, probeTaskKindLatency, probePriorityHigh) {
 				entry.LastLatencyProbeAttempt.Store(0)
 			}
 		}
@@ -629,7 +635,13 @@ func (m *ProbeManager) scanEgress() {
 			}
 		}
 
-		m.enqueueProbe(h, probeTaskKindEgress, probePriorityNormal)
+		priority := probePriorityNormal
+		if !entry.GetEgressIP().IsValid() || entry.LastEgressUpdateAttempt.Load() == 0 {
+			// New nodes need an egress identity before they can become
+			// routable; do not let the dead-node backlog delay them.
+			priority = probePriorityHigh
+		}
+		m.enqueueProbe(h, probeTaskKindEgress, priority)
 
 		return true
 	})
@@ -684,11 +696,21 @@ func (m *ProbeManager) scanLatency() {
 			return true // skip nil outbound
 		}
 
-		if m.isRegularLatencyProbeDue(entry, now, maxLatencyInterval, lookahead) {
-			m.enqueueProbe(h, probeTaskKindLatency, probePriorityNormal)
+		priority := probePriorityNormal
+		if !entry.IsCircuitOpen() {
+			// Healthy nodes feed the 30-second routing freshness tier; they
+			// must not queue behind tens of thousands of dead-node retries.
+			priority = probePriorityHigh
+		}
+		regularInterval := maxLatencyInterval
+		if !entry.IsCircuitOpen() && healthyLatencyProbeInterval < regularInterval {
+			regularInterval = healthyLatencyProbeInterval
+		}
+		if m.isRegularLatencyProbeDue(entry, now, regularInterval, lookahead) {
+			m.enqueueProbe(h, probeTaskKindLatency, priority)
 		}
 		if m.isAuthorityLatencyProbeDue(entry, now, maxAuthorityInterval, authorities, lookahead) {
-			m.enqueueProbe(h, probeTaskKindAuthority, probePriorityNormal)
+			m.enqueueProbe(h, probeTaskKindAuthority, priority)
 		}
 
 		return true
@@ -1003,14 +1025,25 @@ func (m *ProbeManager) probeEgress(hash node.Hash, entry *node.NodeEntry) {
 		m.onProbeEvent("egress")
 	}
 
+	wasOpen := entry.IsCircuitOpen()
+	firstOpenFailure := wasOpen && entry.FailureCount.Load() == 0
 	_, stage, err := m.performEgressProbe(hash)
 	if err != nil {
+		// Circuit-open nodes are already known bad; logging every scheduled
+		// retry floods the journal without adding new information. State
+		// transitions and metrics still expose real failures.
+		if wasOpen && !firstOpenFailure {
+			return
+		}
 		if stage == egressProbeParseError {
 			log.Printf("[probe] parse egress IP for %s: %v", hash.Hex(), err)
 			return
 		}
 		log.Printf("[probe] egress probe failed for %s: %v", hash.Hex(), err)
 		return
+	}
+	if wasOpen {
+		log.Printf("[probe] node %s recovered (egress)", hash.Hex())
 	}
 }
 
@@ -1030,9 +1063,16 @@ func (m *ProbeManager) probeLatency(hash node.Hash, entry *node.NodeEntry, testU
 		m.onProbeEvent("latency")
 	}
 
+	wasOpen := entry.IsCircuitOpen()
+	firstOpenFailure := wasOpen && entry.FailureCount.Load() == 0
 	if _, err := m.performLatencyProbe(hash, testURLs); err != nil {
-		log.Printf("[probe] latency probe failed for %s: %v", hash.Hex(), err)
+		if !wasOpen || firstOpenFailure {
+			log.Printf("[probe] latency probe failed for %s: %v", hash.Hex(), err)
+		}
 		return
+	}
+	if wasOpen {
+		log.Printf("[probe] node %s recovered (latency)", hash.Hex())
 	}
 }
 
@@ -1045,7 +1085,9 @@ func (m *ProbeManager) probeAuthority(hash node.Hash, entry *node.NodeEntry) {
 	if m.onProbeEvent != nil {
 		m.onProbeEvent("latency")
 	}
-	if err := m.performAuthorityProbe(hash); err != nil {
+	wasOpen := entry.IsCircuitOpen()
+	firstOpenFailure := wasOpen && entry.FailureCount.Load() == 0
+	if err := m.performAuthorityProbe(hash); err != nil && (!wasOpen || firstOpenFailure) {
 		log.Printf("[probe] authority probe failed for %s: %v", hash.Hex(), err)
 	}
 }
@@ -1241,6 +1283,8 @@ func (m *ProbeManager) performLatencyProbe(hash node.Hash, testURLs []string) (s
 	if !ok {
 		return "", fmt.Errorf("node not found")
 	}
+	wasOpen := entry.IsCircuitOpen()
+	failuresBefore := entry.FailureCount.Load()
 	version := entry.RoutingVersion()
 	if len(testURLs) == 0 {
 		testURLs = []string{defaultLatencyTestURL}
@@ -1300,7 +1344,12 @@ func (m *ProbeManager) performLatencyProbe(hash node.Hash, testURLs []string) (s
 			message = lastErr.Error()
 			f.Err = lastErr
 		}
-		if lastErr == nil || !errors.Is(lastErr, routing.ErrNoAvailableRelay) {
+		// A node that is already circuit-open has no useful failure count to
+		// increment. Keep the attempt/error (for relay attribution and
+		// observability) but skip the failure sample so the dead pool does not
+		// churn failure counters and cache writes on every scheduled retry.
+		countFailure := !wasOpen || failuresBefore == 0
+		if countFailure && (lastErr == nil || !errors.Is(lastErr, routing.ErrNoAvailableRelay)) {
 			failed := false
 			f.Result = &failed
 		}

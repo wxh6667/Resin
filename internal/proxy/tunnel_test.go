@@ -2,13 +2,18 @@ package proxy
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"io"
 	"net"
+	"net/netip"
 	"strings"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
+	"github.com/Resinat/Resin/internal/model"
 	"github.com/Resinat/Resin/internal/node"
 	M "github.com/sagernet/sing/common/metadata"
 )
@@ -70,7 +75,7 @@ func TestPreparedTunnelZeroTrafficFailureRetainsBinding(t *testing.T) {
 			if result.netOK || result.upstreamErr != nil || result.upstreamStage != "connect_zero_traffic" || result.ingressBytes != 0 || result.egressBytes != 0 {
 				t.Fatalf("expected zero-traffic failure without a network error: %+v", result)
 			}
-			prepared.session.recordResult(result.netOK, result.upstreamErr)
+			prepared.session.recordResult(result.netOK, result.upstreamErr, result.clientSide)
 			f := awaitTunnelResultFeedback(t, recorder)
 			if *f.Result || f.Err != nil || f.Relay != info {
 				t.Fatalf("nil-error failure lost connection binding or invented an error: %+v", f)
@@ -82,6 +87,237 @@ func TestPreparedTunnelZeroTrafficFailureRetainsBinding(t *testing.T) {
 				t.Fatalf("binding invalidations: got %d, want 1", got)
 			}
 		})
+	}
+}
+
+func TestPumpPreparedTunnelReader_NoIngressAfterClientDataTimesOut(t *testing.T) {
+	clientConn, clientPeer := net.Pipe()
+	upstreamConn, upstreamPeer := net.Pipe()
+	defer clientPeer.Close()
+	defer upstreamPeer.Close()
+
+	received := make(chan string, 1)
+	go func() {
+		buf := make([]byte, len("hello"))
+		if _, err := io.ReadFull(upstreamPeer, buf); err != nil {
+			received <- ""
+			return
+		}
+		received <- string(buf)
+		// Keep the upstream connection open without replying so the tunnel stalls.
+		_, _ = io.Copy(io.Discard, upstreamPeer)
+	}()
+
+	resultCh := make(chan tunnelRelayResult, 1)
+	go func() {
+		resultCh <- pumpPreparedTunnelReader(
+			clientConn,
+			clientConn,
+			&preparedTunnel{
+				upstreamConn: upstreamConn,
+				recordResult: func(bool, error, bool) {},
+			},
+			tunnelPumpOptions{firstByteTimeout: 100 * time.Millisecond},
+		)
+	}()
+
+	if _, err := clientPeer.Write([]byte("hello")); err != nil {
+		t.Fatalf("write client data: %v", err)
+	}
+	select {
+	case got := <-received:
+		if got != "hello" {
+			t.Fatalf("upstream payload: got %q, want %q", got, "hello")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("upstream did not receive client data")
+	}
+
+	select {
+	case result := <-resultCh:
+		if result.netOK {
+			t.Fatalf("stalled tunnel reported success: %+v", result)
+		}
+		if result.upstreamStage != "connect_no_ingress_traffic" {
+			t.Fatalf("upstream_stage: got %q, want %q", result.upstreamStage, "connect_no_ingress_traffic")
+		}
+		if !errors.Is(result.upstreamErr, errTunnelFirstByteTimeout) {
+			t.Fatalf("upstream_err: got %v, want %v", result.upstreamErr, errTunnelFirstByteTimeout)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("pump did not abort a tunnel with client data and no upstream response")
+	}
+}
+
+func TestPumpPreparedTunnelReader_IngressCancelsFirstByteTimeout(t *testing.T) {
+	clientConn, clientPeer := net.Pipe()
+	upstreamConn, upstreamPeer := net.Pipe()
+	defer clientPeer.Close()
+	defer upstreamPeer.Close()
+
+	go func() {
+		buf := make([]byte, len("hello"))
+		if _, err := io.ReadFull(upstreamPeer, buf); err != nil {
+			return
+		}
+		_, _ = upstreamPeer.Write([]byte("world"))
+		_ = upstreamPeer.Close()
+	}()
+
+	resultCh := make(chan tunnelRelayResult, 1)
+	go func() {
+		resultCh <- pumpPreparedTunnelReader(
+			clientConn,
+			clientConn,
+			&preparedTunnel{
+				upstreamConn: upstreamConn,
+				recordResult: func(bool, error, bool) {},
+			},
+			tunnelPumpOptions{firstByteTimeout: 100 * time.Millisecond},
+		)
+	}()
+
+	if _, err := clientPeer.Write([]byte("hello")); err != nil {
+		t.Fatalf("write client data: %v", err)
+	}
+	buf := make([]byte, len("world"))
+	if _, err := io.ReadFull(clientPeer, buf); err != nil {
+		t.Fatalf("read upstream data: %v", err)
+	}
+	if string(buf) != "world" {
+		t.Fatalf("upstream payload: got %q, want %q", string(buf), "world")
+	}
+
+	select {
+	case result := <-resultCh:
+		if !result.netOK {
+			t.Fatalf("tunnel with upstream ingress failed: %+v", result)
+		}
+		if errors.Is(result.upstreamErr, errTunnelFirstByteTimeout) {
+			t.Fatal("first-byte timeout fired despite upstream ingress")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("pump did not finish after upstream close")
+	}
+}
+
+func TestClassifyTunnelCopy_AttributesClientSideFailures(t *testing.T) {
+	reset := syscall.ECONNRESET
+
+	t.Run("ingress client write failure", func(t *testing.T) {
+		result := classifyTunnelCopy(
+			tunnelCopyResult{n: 10, err: reset, writeErr: reset},
+			tunnelCopyResult{},
+			true,
+		)
+		if !result.clientSide || result.proxyErr != ErrClientDisconnected || result.netOK {
+			t.Fatalf("got %+v, want client-side disconnect", result)
+		}
+		if result.upstreamStage != "connect_upstream_to_client_copy" {
+			t.Fatalf("stage: got %q", result.upstreamStage)
+		}
+	})
+
+	t.Run("egress client read failure", func(t *testing.T) {
+		result := classifyTunnelCopy(
+			tunnelCopyResult{},
+			tunnelCopyResult{n: 10, err: reset},
+			true,
+		)
+		if !result.clientSide || result.proxyErr != ErrClientDisconnected || result.netOK {
+			t.Fatalf("got %+v, want client-side disconnect", result)
+		}
+		if result.upstreamStage != "connect_client_to_upstream_copy" {
+			t.Fatalf("stage: got %q", result.upstreamStage)
+		}
+	})
+
+	t.Run("egress upstream write failure", func(t *testing.T) {
+		result := classifyTunnelCopy(
+			tunnelCopyResult{},
+			tunnelCopyResult{n: 10, err: reset, writeErr: reset},
+			true,
+		)
+		if result.clientSide || result.proxyErr != ErrUpstreamRequestFailed || result.netOK {
+			t.Fatalf("got %+v, want upstream failure", result)
+		}
+	})
+
+	t.Run("ingress upstream read failure", func(t *testing.T) {
+		result := classifyTunnelCopy(
+			tunnelCopyResult{n: 10, err: reset},
+			tunnelCopyResult{},
+			true,
+		)
+		if result.clientSide || result.proxyErr != ErrUpstreamRequestFailed || result.netOK {
+			t.Fatalf("got %+v, want upstream failure", result)
+		}
+	})
+
+	t.Run("clean EOF is not a failure", func(t *testing.T) {
+		result := classifyTunnelCopy(
+			tunnelCopyResult{n: 10, err: io.EOF},
+			tunnelCopyResult{n: 10, err: io.EOF},
+			true,
+		)
+		if !result.netOK || result.clientSide {
+			t.Fatalf("got %+v, want success", result)
+		}
+	})
+}
+
+func TestPrepareConnectTunnel_RetriesDialOnSameIPNode(t *testing.T) {
+	env := newProxyE2EEnv(t)
+	egress := netip.MustParseAddr("203.0.113.10")
+	hashA := node.HashFromRawOptions(json.RawMessage(`{"type":"stub","server":"127.0.0.1","server_port":1}`))
+	hashB := addProxyE2ENode(t, env, json.RawMessage(`{"type":"stub","server":"127.0.0.1","server_port":2}`), egress)
+
+	var dialA, dialB atomic.Int32
+	setProxyE2ENodeDialFunc(t, env, hashA, func(context.Context, string, M.Socksaddr) (net.Conn, error) {
+		dialA.Add(1)
+		return nil, errors.New("dial A failed")
+	})
+	conn, peer := net.Pipe()
+	defer conn.Close()
+	defer peer.Close()
+	setProxyE2ENodeDialFunc(t, env, hashB, func(context.Context, string, M.Socksaddr) (net.Conn, error) {
+		dialB.Add(1)
+		return conn, nil
+	})
+
+	now := time.Now()
+	if err := env.router.UpsertLease(model.Lease{
+		PlatformID:     "plat-id",
+		Account:        "acct-retry",
+		NodeHash:       hashA.Hex(),
+		EgressIP:       egress.String(),
+		CreatedAtNs:    now.UnixNano(),
+		ExpiryNs:       now.Add(time.Hour).UnixNano(),
+		LastAccessedNs: now.UnixNano(),
+	}); err != nil {
+		t.Fatalf("seed lease: %v", err)
+	}
+
+	prepared := prepareConnectTunnel(
+		context.Background(),
+		tunnelDeps{router: env.router, pool: env.pool, dialRetries: 1},
+		"plat",
+		"acct-retry",
+		"example.com:443",
+	)
+	if prepared.session == nil {
+		t.Fatalf("retry did not produce a tunnel: %+v", prepared)
+	}
+	defer prepared.session.upstreamConn.Close()
+	if prepared.route.NodeHash != hashB {
+		t.Fatalf("retry selected %s, want same-IP node %s", prepared.route.NodeHash.Hex(), hashB.Hex())
+	}
+	if dialA.Load() != 1 || dialB.Load() != 1 {
+		t.Fatalf("dial attempts: A=%d B=%d, want 1/1", dialA.Load(), dialB.Load())
+	}
+	lease := env.router.ReadLease(model.LeaseKey{PlatformID: "plat-id", Account: "acct-retry"})
+	if lease == nil || lease.NodeHash != hashB.Hex() {
+		t.Fatalf("sticky lease was not moved to the retry node: %+v", lease)
 	}
 }
 
@@ -130,7 +366,7 @@ func TestPumpPreparedTunnelReader_FallsBackToFullCloseWhenHalfCloseUnavailable(t
 			clientConn,
 			&preparedTunnel{
 				upstreamConn: upstreamConn,
-				recordResult: func(bool, error) {},
+				recordResult: func(bool, error, bool) {},
 			},
 			tunnelPumpOptions{},
 		)
@@ -226,7 +462,7 @@ func TestPumpPreparedTunnelReader_ClientReadResetAfterIngressDoesNotFail(t *test
 			proxyClientConn,
 			&preparedTunnel{
 				upstreamConn: proxyUpstreamConn,
-				recordResult: func(bool, error) {},
+				recordResult: func(bool, error, bool) {},
 			},
 			tunnelPumpOptions{},
 		)

@@ -43,13 +43,20 @@ type Socks5InboundConfig struct {
 	Events           EventEmitter
 	MetricsSink      MetricsEventSink
 	ProxyBypassRules []string
+	// TunnelFirstByteTimeout aborts tunnels that forward client data but
+	// receive no upstream bytes within the timeout. Zero disables it.
+	TunnelFirstByteTimeout time.Duration
+	// ConnectDialRetries retries a failed CONNECT dial on another node.
+	// Zero disables retries.
+	ConnectDialRetries int
 }
 
 // Socks5Inbound implements SOCKS5 CONNECT over a raw TCP connection.
 type Socks5Inbound struct {
-	token  string
-	tunnel tunnelDeps
-	events EventEmitter
+	token          string
+	tunnel         tunnelDeps
+	events         EventEmitter
+	firstByteLimit time.Duration
 }
 
 type socks5HandshakeResult struct {
@@ -73,8 +80,10 @@ func NewSocks5Inbound(cfg Socks5InboundConfig) *Socks5Inbound {
 			health:      cfg.Health,
 			metricsSink: cfg.MetricsSink,
 			bypass:      NewTargetBypassMatcher(cfg.ProxyBypassRules),
+			dialRetries: cfg.ConnectDialRetries,
 		},
-		events: ev,
+		events:         ev,
+		firstByteLimit: cfg.TunnelFirstByteTimeout,
 	}
 }
 
@@ -152,6 +161,7 @@ func (s *Socks5Inbound) ServeConnContext(baseCtx context.Context, conn net.Conn)
 
 	relay := pumpPreparedTunnel(conn, reader, prepare.session, tunnelPumpOptions{
 		onFirstIngressByte: lifecycle.markFirstByteReceived,
+		firstByteTimeout:   s.firstByteLimit,
 	})
 	lifecycle.addIngressBytes(relay.ingressBytes)
 	lifecycle.addEgressBytes(relay.egressBytes)
@@ -160,7 +170,7 @@ func (s *Socks5Inbound) ServeConnContext(baseCtx context.Context, conn net.Conn)
 		lifecycle.setUpstreamError(relay.upstreamStage, relay.upstreamErr)
 	}
 	lifecycle.setNetOK(relay.netOK)
-	prepare.session.recordResult(relay.netOK, relay.upstreamErr)
+	prepare.session.recordResult(relay.netOK, relay.upstreamErr, relay.clientSide)
 }
 
 func (s *Socks5Inbound) performHandshake(conn net.Conn, reader *bufio.Reader, requireAuthInfo bool) socks5HandshakeResult {

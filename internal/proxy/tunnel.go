@@ -23,11 +23,12 @@ type tunnelDeps struct {
 	health      HealthRecorder
 	metricsSink MetricsEventSink
 	bypass      *TargetBypassMatcher
+	dialRetries int
 }
 
 type preparedTunnel struct {
 	upstreamConn net.Conn
-	recordResult func(bool, error)
+	recordResult func(ok bool, err error, clientSide bool)
 }
 
 type tunnelPrepareResult struct {
@@ -47,11 +48,130 @@ type tunnelRelayResult struct {
 	proxyErr      *ProxyError
 	upstreamStage string
 	upstreamErr   error
+	// clientSide reports that the failure came from the client side
+	// (client read/write aborted), so node health must not be penalised.
+	clientSide bool
 }
 
 type tunnelPumpOptions struct {
 	requireBidirectionalTraffic bool
 	onFirstIngressByte          func()
+	// firstByteTimeout aborts a tunnel that has forwarded client bytes but
+	// received no upstream bytes within the timeout. Zero disables it.
+	firstByteTimeout time.Duration
+}
+
+var errTunnelFirstByteTimeout = errors.New("no upstream bytes after client data")
+
+// tunnelStallGuard closes a tunnel once client data has been forwarded and the
+// upstream side stays silent for too long. Idle tunnels (no client data) are
+// left alone so long-lived sessions are not penalised.
+type tunnelStallGuard struct {
+	timeout   time.Duration
+	closeBoth func()
+
+	mu          sync.Mutex
+	started     bool
+	ingressSeen bool
+	timedOut    bool
+	timer       *time.Timer
+}
+
+func newTunnelStallGuard(timeout time.Duration, closeBoth func()) *tunnelStallGuard {
+	if timeout <= 0 {
+		return nil
+	}
+	return &tunnelStallGuard{timeout: timeout, closeBoth: closeBoth}
+}
+
+func (g *tunnelStallGuard) onEgress(n int) {
+	if g == nil || n <= 0 {
+		return
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.started || g.ingressSeen || g.timedOut {
+		return
+	}
+	g.started = true
+	g.timer = time.AfterFunc(g.timeout, g.fire)
+}
+
+func (g *tunnelStallGuard) onIngress(n int) {
+	if g == nil || n <= 0 {
+		return
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.ingressSeen {
+		return
+	}
+	g.ingressSeen = true
+	if g.timer != nil {
+		g.timer.Stop()
+	}
+}
+
+func (g *tunnelStallGuard) fire() {
+	g.mu.Lock()
+	if g.ingressSeen || g.timedOut {
+		g.mu.Unlock()
+		return
+	}
+	g.timedOut = true
+	g.mu.Unlock()
+	g.closeBoth()
+}
+
+func (g *tunnelStallGuard) stop() {
+	if g == nil {
+		return
+	}
+	g.mu.Lock()
+	if g.timer != nil {
+		g.timer.Stop()
+	}
+	g.mu.Unlock()
+}
+
+func (g *tunnelStallGuard) didTimeout() bool {
+	if g == nil {
+		return false
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.timedOut
+}
+
+type readObserver struct {
+	reader  io.Reader
+	observe func(int)
+}
+
+func (r *readObserver) Read(p []byte) (int, error) {
+	n, err := r.reader.Read(p)
+	if n > 0 && r.observe != nil {
+		r.observe(n)
+	}
+	return n, err
+}
+
+// writeErrorRecorder remembers whether an io.Copy failure came from the
+// destination write (upstream/client) rather than the source read. This is how
+// Envoy-style UF/UC vs DC/DR attribution is done locally.
+type writeErrorRecorder struct {
+	writer io.Writer
+	err    error
+}
+
+func (w *writeErrorRecorder) Write(p []byte) (int, error) {
+	n, err := w.writer.Write(p)
+	if err != nil {
+		w.err = err
+	} else if n < len(p) {
+		w.err = io.ErrShortWrite
+	}
+	return n, err
 }
 
 type firstByteReader struct {
@@ -79,46 +199,77 @@ func prepareConnectTunnel(
 		return prepareDirectConnectTunnel(ctx, deps, target)
 	}
 
-	routed, routeErr := resolveRoutedOutbound(deps.router, deps.pool, platformName, account, target)
-	if routeErr != nil {
-		return tunnelPrepareResult{proxyErr: routeErr}
-	}
-
 	domain := netutil.ExtractDomain(target)
-	nodeHashRaw := routed.Route.NodeHash
-	if deps.health != nil {
-		go recordLatencyForVersion(deps.health, nodeHashRaw, routed.Route.NodeVersion, domain, nil)
+	retries := deps.dialRetries
+	if retries < 0 {
+		retries = 0
 	}
+	exclude := make(map[node.Hash]struct{}, retries+1)
+	var lastFailure tunnelPrepareResult
 
-	rawConn, err := routed.Outbound.DialContext(ctx, "tcp", M.ParseSocksaddr(target))
-	if err != nil {
-		proxyErr := classifyConnectError(err)
-		if proxyErr == nil {
-			return tunnelPrepareResult{
-				route:    routed.Route,
-				canceled: true,
+	for attempt := 0; attempt <= retries; attempt++ {
+		routed, routeErr := resolveRoutedOutbound(deps.router, deps.pool, platformName, account, target, exclude)
+		if routeErr != nil {
+			if attempt == 0 {
+				return tunnelPrepareResult{proxyErr: routeErr}
 			}
+			// No further candidate: keep the real dial error instead of
+			// reporting a misleading NO_AVAILABLE_NODES.
+			break
 		}
-		if deps.health != nil {
-			recordPassiveFailureAsync(deps.health, routed.Route, err, node.RelayInfo{})
-		}
-		return tunnelPrepareResult{
-			route:         routed.Route,
-			proxyErr:      proxyErr,
-			upstreamStage: "connect_dial",
-			upstreamErr:   err,
-		}
-	}
 
+		if deps.health != nil {
+			go recordLatencyForVersion(deps.health, routed.Route.NodeHash, routed.Route.NodeVersion, domain, nil)
+		}
+
+		rawConn, err := routed.Outbound.DialContext(ctx, "tcp", M.ParseSocksaddr(target))
+		if err != nil {
+			proxyErr := classifyConnectError(err)
+			if proxyErr == nil {
+				return tunnelPrepareResult{
+					route:    routed.Route,
+					canceled: true,
+				}
+			}
+			if deps.health != nil {
+				recordPassiveFailureAsync(deps.health, routed.Route, err, node.RelayInfo{})
+			}
+			lastFailure = tunnelPrepareResult{
+				route:         routed.Route,
+				proxyErr:      proxyErr,
+				upstreamStage: "connect_dial",
+				upstreamErr:   err,
+			}
+			exclude[routed.Route.NodeHash] = struct{}{}
+			continue
+		}
+
+		return prepareDialedTunnel(deps, routed, rawConn, domain)
+	}
+	return lastFailure
+}
+
+func prepareDialedTunnel(
+	deps tunnelDeps,
+	routed routedOutbound,
+	rawConn net.Conn,
+	domain string,
+) tunnelPrepareResult {
 	relayInfo := node.RelayInfoFromConn(rawConn)
-	recordResult := func(ok bool, err error) {
-		if deps.health != nil {
-			if ok {
-				recordPassiveResultAsync(deps.health, routed.Route, true, relayInfo)
-			} else {
-				recordPassiveFailureAsync(deps.health, routed.Route, relayInfo.WrapError(err), relayInfo)
-			}
+	recordResult := func(ok bool, err error, clientSide bool) {
+		if deps.health == nil {
+			return
 		}
+		if ok {
+			recordPassiveResultAsync(deps.health, routed.Route, true, relayInfo)
+			return
+		}
+		// Client-side aborts (client closed/reset its side) are not node
+		// failures and must not trip the circuit breaker.
+		if clientSide {
+			return
+		}
+		recordPassiveFailureAsync(deps.health, routed.Route, relayInfo.WrapError(err), relayInfo)
 	}
 
 	var upstreamBase net.Conn = rawConn
@@ -129,7 +280,7 @@ func prepareConnectTunnel(
 
 	upstreamConn := newTLSLatencyConn(upstreamBase, func(latency time.Duration) {
 		if deps.health != nil {
-			recordLatencyForVersion(deps.health, nodeHashRaw, routed.Route.NodeVersion, domain, &latency)
+			recordLatencyForVersion(deps.health, routed.Route.NodeHash, routed.Route.NodeVersion, domain, &latency)
 		}
 	})
 
@@ -166,7 +317,7 @@ func prepareDirectConnectTunnel(ctx context.Context, deps tunnelDeps, target str
 	return tunnelPrepareResult{
 		session: &preparedTunnel{
 			upstreamConn: upstreamConn,
-			recordResult: func(bool, error) {},
+			recordResult: func(bool, error, bool) {},
 		},
 	}
 }
@@ -204,10 +355,6 @@ func pumpPreparedTunnelReader(
 		return tunnelRelayResult{}
 	}
 
-	type copyResult struct {
-		n   int64
-		err error
-	}
 	var closeBothOnce sync.Once
 	closeBoth := func() {
 		closeBothOnce.Do(func() {
@@ -215,38 +362,71 @@ func pumpPreparedTunnelReader(
 			_ = session.upstreamConn.Close()
 		})
 	}
-	ingressBytesCh := make(chan copyResult, 1)
-	egressBytesCh := make(chan copyResult, 1)
+	guard := newTunnelStallGuard(opts.firstByteTimeout, closeBoth)
+	defer guard.stop()
+
+	ingressBytesCh := make(chan tunnelCopyResult, 1)
+	egressBytesCh := make(chan tunnelCopyResult, 1)
 	go func() {
-		n, copyErr := io.Copy(session.upstreamConn, clientToUpstream)
+		var clientReader io.Reader = clientToUpstream
+		if guard != nil {
+			clientReader = &readObserver{reader: clientReader, observe: guard.onEgress}
+		}
+		upstreamWriter := &writeErrorRecorder{writer: session.upstreamConn}
+		n, copyErr := io.Copy(upstreamWriter, clientReader)
 		if !isBenignTunnelCopyError(copyErr) || !closeWriteConn(session.upstreamConn) {
 			closeBoth()
 		}
-		egressBytesCh <- copyResult{n: n, err: copyErr}
+		egressBytesCh <- tunnelCopyResult{n: n, err: copyErr, writeErr: upstreamWriter.err}
 	}()
 	go func() {
 		var upstreamReader io.Reader = session.upstreamConn
+		if guard != nil {
+			upstreamReader = &readObserver{reader: upstreamReader, observe: guard.onIngress}
+		}
 		if opts.onFirstIngressByte != nil {
 			// 隧道首字耗时以目标站点返回的第一批字节为准，而不是 CONNECT/SOCKS 握手完成。
-			upstreamReader = &firstByteReader{reader: session.upstreamConn, onFirstByte: opts.onFirstIngressByte}
+			upstreamReader = &firstByteReader{reader: upstreamReader, onFirstByte: opts.onFirstIngressByte}
 		}
-		n, copyErr := io.Copy(clientConn, upstreamReader)
+		clientWriter := &writeErrorRecorder{writer: clientConn}
+		n, copyErr := io.Copy(clientWriter, upstreamReader)
 		if !isBenignTunnelCopyError(copyErr) || !closeWriteConn(clientConn) {
 			closeBoth()
 		}
-		ingressBytesCh <- copyResult{n: n, err: copyErr}
+		ingressBytesCh <- tunnelCopyResult{n: n, err: copyErr, writeErr: clientWriter.err}
 	}()
 
 	ingressResult := <-ingressBytesCh
 	egressResult := <-egressBytesCh
 	closeBoth()
 
+	if guard.didTimeout() {
+		return tunnelRelayResult{
+			ingressBytes:  ingressResult.n,
+			egressBytes:   egressResult.n,
+			netOK:         false,
+			proxyErr:      ErrUpstreamRequestFailed,
+			upstreamStage: "connect_no_ingress_traffic",
+			upstreamErr:   errTunnelFirstByteTimeout,
+		}
+	}
+
+	return classifyTunnelCopy(ingressResult, egressResult, opts.requireBidirectionalTraffic)
+}
+
+type tunnelCopyResult struct {
+	n        int64
+	err      error
+	writeErr error
+}
+
+func classifyTunnelCopy(ingressResult, egressResult tunnelCopyResult, requireBidirectionalTraffic bool) tunnelRelayResult {
 	ingressErrBenign := isBenignTunnelCopyError(ingressResult.err)
 	egressErrBenign := isBenignTunnelCopyError(egressResult.err)
 	// A client-side TCP reset after the upstream response has already started is
 	// a shutdown artifact, not an upstream failure. This commonly happens when a
 	// tunnel client exits immediately after consuming the response.
-	if !egressErrBenign && ingressResult.n > 0 && isClientReadResetError(egressResult.err) {
+	if !egressErrBenign && ingressResult.n > 0 && egressResult.writeErr == nil && isClientReadResetError(egressResult.err) {
 		egressErrBenign = true
 	}
 
@@ -258,15 +438,29 @@ func pumpPreparedTunnelReader(
 	switch {
 	case !ingressErrBenign:
 		result.netOK = false
-		result.proxyErr = tunnelCopyError(ingressResult.err)
-		result.upstreamStage = "connect_upstream_to_client_copy"
 		result.upstreamErr = ingressResult.err
+		result.upstreamStage = "connect_upstream_to_client_copy"
+		if ingressResult.writeErr != nil {
+			// Writing the upstream stream to the client failed: downstream
+			// abort, not an upstream node failure.
+			result.clientSide = true
+			result.proxyErr = ErrClientDisconnected
+		} else {
+			result.proxyErr = tunnelCopyError(ingressResult.err)
+		}
 	case !egressErrBenign:
 		result.netOK = false
-		result.proxyErr = tunnelCopyError(egressResult.err)
-		result.upstreamStage = "connect_client_to_upstream_copy"
 		result.upstreamErr = egressResult.err
-	case opts.requireBidirectionalTraffic && (ingressResult.n == 0 || egressResult.n == 0):
+		result.upstreamStage = "connect_client_to_upstream_copy"
+		if egressResult.writeErr == nil {
+			// Reading the client stream failed: downstream abort, not an
+			// upstream node failure.
+			result.clientSide = true
+			result.proxyErr = ErrClientDisconnected
+		} else {
+			result.proxyErr = tunnelCopyError(egressResult.err)
+		}
+	case requireBidirectionalTraffic && (ingressResult.n == 0 || egressResult.n == 0):
 		result.netOK = false
 		result.proxyErr = ErrUpstreamRequestFailed
 		switch {

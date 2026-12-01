@@ -80,6 +80,16 @@ const (
 )
 
 func (r *Router) RouteRequest(platName, account, target string) (RouteResult, error) {
+	return r.RouteRequestExcluding(platName, account, target, nil)
+}
+
+// RouteRequestExcluding routes a request while excluding already-tried nodes.
+// It is used by the CONNECT dial-retry path: sticky leases still prefer the
+// same egress IP, then fall back to another healthy node.
+func (r *Router) RouteRequestExcluding(
+	platName, account, target string,
+	exclude map[node.Hash]struct{},
+) (RouteResult, error) {
 	plat, err := r.resolvePlatform(platName)
 	if err != nil {
 		return RouteResult{}, err
@@ -89,9 +99,9 @@ func (r *Router) RouteRequest(platName, account, target string) (RouteResult, er
 	state := r.ensurePlatformState(plat.ID)
 	var result RouteResult
 	if account == "" {
-		result, err = r.routeRandom(plat, state, targetDomain)
+		result, err = r.routeRandom(plat, state, targetDomain, exclude)
 	} else {
-		result, err = r.routeSticky(plat, state, account, targetDomain, time.Now())
+		result, err = r.routeSticky(plat, state, account, targetDomain, time.Now(), exclude)
 	}
 	if err != nil {
 		return RouteResult{}, err
@@ -130,12 +140,21 @@ func (r *Router) ensurePlatformState(platformID string) *PlatformRoutingState {
 	return state
 }
 
+func isExcluded(exclude map[node.Hash]struct{}, h node.Hash) bool {
+	if len(exclude) == 0 {
+		return false
+	}
+	_, ok := exclude[h]
+	return ok
+}
+
 func (r *Router) routeRandom(
 	plat *platform.Platform,
 	state *PlatformRoutingState,
 	targetDomain string,
+	exclude map[node.Hash]struct{},
 ) (RouteResult, error) {
-	h, entry, version, err := r.selectLiveRandomRoute(plat, state.IPLoadStats, targetDomain)
+	h, entry, version, err := r.selectLiveRandomRoute(plat, state.IPLoadStats, targetDomain, exclude)
 	if err != nil {
 		return RouteResult{}, err
 	}
@@ -153,6 +172,7 @@ func (r *Router) routeSticky(
 	account string,
 	targetDomain string,
 	now time.Time,
+	exclude map[node.Hash]struct{},
 ) (RouteResult, error) {
 	nowNs := now.UnixNano()
 	var result RouteResult
@@ -168,6 +188,7 @@ func (r *Router) routeSticky(
 			nowNs,
 			current,
 			loaded,
+			exclude,
 		)
 		if err != nil {
 			routeErr = err
@@ -189,6 +210,7 @@ func (r *Router) decideStickyLease(
 	nowNs int64,
 	current Lease,
 	loaded bool,
+	exclude map[node.Hash]struct{},
 ) (Lease, xsync.ComputeOp, RouteResult, error) {
 	hadPreviousLease := loaded
 	invalidation := leaseInvalidationNone
@@ -199,10 +221,10 @@ func (r *Router) decideStickyLease(
 	}
 
 	if loaded {
-		if newLease, hitResult, ok := r.tryLeaseHit(plat, account, current, nowNs); ok {
+		if newLease, hitResult, ok := r.tryLeaseHit(plat, account, current, nowNs, exclude); ok {
 			return newLease, xsync.UpdateOp, hitResult, nil
 		}
-		if newLease, rotatedResult, ok := r.tryLeaseSameIPRotation(plat, account, current, targetDomain, nowNs); ok {
+		if newLease, rotatedResult, ok := r.tryLeaseSameIPRotation(plat, account, current, targetDomain, nowNs, exclude); ok {
 			return newLease, xsync.UpdateOp, rotatedResult, nil
 		}
 		invalidation = leaseInvalidationRemove
@@ -218,6 +240,7 @@ func (r *Router) decideStickyLease(
 		current,
 		hadPreviousLease,
 		invalidation,
+		exclude,
 	)
 }
 
@@ -231,8 +254,9 @@ func (r *Router) createOrAbortStickyLease(
 	previous Lease,
 	hadPreviousLease bool,
 	invalidation leaseInvalidationReason,
+	exclude map[node.Hash]struct{},
 ) (Lease, xsync.ComputeOp, RouteResult, error) {
-	newLease, createdResult, err := r.createLease(plat, state, targetDomain, now, nowNs)
+	newLease, createdResult, err := r.createLease(plat, state, targetDomain, now, nowNs, exclude)
 	if err != nil {
 		r.cleanupPreviousLease(state, previous, hadPreviousLease, invalidation, plat.ID, account)
 		lease, op := abortLeaseCreate(previous, hadPreviousLease)
@@ -256,7 +280,11 @@ func (r *Router) tryLeaseHit(
 	account string,
 	current Lease,
 	nowNs int64,
+	exclude map[node.Hash]struct{},
 ) (Lease, RouteResult, bool) {
+	if isExcluded(exclude, current.NodeHash) {
+		return Lease{}, RouteResult{}, false
+	}
 	entry, ok := r.pool.GetEntry(current.NodeHash)
 	if !ok {
 		return Lease{}, RouteResult{}, false
@@ -289,6 +317,7 @@ func (r *Router) tryLeaseSameIPRotation(
 	current Lease,
 	targetDomain string,
 	nowNs int64,
+	exclude map[node.Hash]struct{},
 ) (Lease, RouteResult, bool) {
 	bestHash, ok := chooseSameIPRotationCandidate(
 		plat,
@@ -297,6 +326,7 @@ func (r *Router) tryLeaseSameIPRotation(
 		targetDomain,
 		r.authorities(),
 		r.p2cWindow(),
+		exclude,
 	)
 	if !ok {
 		return Lease{}, RouteResult{}, false
@@ -334,8 +364,9 @@ func (r *Router) createLease(
 	targetDomain string,
 	now time.Time,
 	nowNs int64,
+	exclude map[node.Hash]struct{},
 ) (Lease, RouteResult, error) {
-	h, entry, version, err := r.selectLiveRandomRoute(plat, state.IPLoadStats, targetDomain)
+	h, entry, version, err := r.selectLiveRandomRoute(plat, state.IPLoadStats, targetDomain, exclude)
 	if err != nil {
 		return Lease{}, RouteResult{}, err
 	}
@@ -410,10 +441,11 @@ func (r *Router) selectLiveRandomRoute(
 	plat *platform.Platform,
 	stats *IPLoadStats,
 	targetDomain string,
+	exclude map[node.Hash]struct{},
 ) (node.Hash, *node.NodeEntry, uint64, error) {
 	var lastMissing node.Hash
 	for i := 0; i < livePickAttempts; i++ {
-		h, err := randomRoute(plat, stats, r.pool, targetDomain, r.authorities(), r.p2cWindow())
+		h, err := randomRoute(plat, stats, r.pool, targetDomain, r.authorities(), r.p2cWindow(), exclude)
 		if err != nil {
 			return node.Zero, nil, 0, err
 		}
@@ -440,12 +472,16 @@ func chooseSameIPRotationCandidate(
 	targetDomain string,
 	authorities []string,
 	window time.Duration,
+	exclude map[node.Hash]struct{},
 ) (node.Hash, bool) {
 	bestKnownHash := node.Zero
 	bestKnownLatency := time.Duration(math.MaxInt64)
 	fallbackHash := node.Zero
 
 	plat.View().Range(func(h node.Hash) bool {
+		if isExcluded(exclude, h) {
+			return true
+		}
 		entry, ok := pool.GetEntry(h)
 		if !ok || entry.GetEgressIP() != targetIP {
 			return true

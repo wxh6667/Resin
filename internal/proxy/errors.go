@@ -75,6 +75,14 @@ var (
 		ResinError: "UPSTREAM_REQUEST_FAILED",
 		Message:    "Upstream request failed",
 	}
+	// ErrClientDisconnected is log-only for tunnel copies: the client aborted
+	// its side, so the node must not be penalised. 499 follows the common
+	// "client closed request" convention.
+	ErrClientDisconnected = &ProxyError{
+		HTTPCode:   499,
+		ResinError: "CLIENT_DISCONNECTED",
+		Message:    "Client disconnected before the tunnel completed",
+	}
 	ErrInternalError = &ProxyError{
 		HTTPCode:   http.StatusInternalServerError,
 		ResinError: "INTERNAL_ERROR",

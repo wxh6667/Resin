@@ -9,6 +9,7 @@ import (
 	"net/http/httptrace"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/Resinat/Resin/internal/netutil"
 	"github.com/Resinat/Resin/internal/outbound"
@@ -26,6 +27,12 @@ type ForwardProxyConfig struct {
 	OutboundTransport OutboundTransportConfig
 	TransportPool     *OutboundTransportPool
 	ProxyBypassRules  []string
+	// TunnelFirstByteTimeout aborts CONNECT tunnels that forward client data
+	// but receive no upstream bytes within the timeout. Zero disables it.
+	TunnelFirstByteTimeout time.Duration
+	// ConnectDialRetries retries a failed CONNECT dial on another node.
+	// Zero disables retries.
+	ConnectDialRetries int
 }
 
 // ForwardProxy implements an HTTP forward proxy with Proxy-Authorization
@@ -43,6 +50,8 @@ type ForwardProxy struct {
 	directTransport   *http.Transport
 	directOnce        sync.Once
 	bypass            *TargetBypassMatcher
+	tunnelFirstByte   time.Duration
+	connectDialRetry  int
 }
 
 // NewForwardProxy creates a new forward proxy handler.
@@ -57,15 +66,17 @@ func NewForwardProxy(cfg ForwardProxyConfig) *ForwardProxy {
 		transportPool = NewOutboundTransportPool(transportCfg)
 	}
 	return &ForwardProxy{
-		token:           cfg.ProxyToken,
-		router:          cfg.Router,
-		pool:            cfg.Pool,
-		health:          cfg.Health,
-		events:          ev,
-		metricsSink:     cfg.MetricsSink,
-		transportConfig: transportCfg,
-		transportPool:   transportPool,
-		bypass:          NewTargetBypassMatcher(cfg.ProxyBypassRules),
+		token:            cfg.ProxyToken,
+		router:           cfg.Router,
+		pool:             cfg.Pool,
+		health:           cfg.Health,
+		events:           ev,
+		metricsSink:      cfg.MetricsSink,
+		transportConfig:  transportCfg,
+		transportPool:    transportPool,
+		bypass:           NewTargetBypassMatcher(cfg.ProxyBypassRules),
+		tunnelFirstByte:  cfg.TunnelFirstByteTimeout,
+		connectDialRetry: cfg.ConnectDialRetries,
 	}
 }
 
@@ -232,7 +243,7 @@ func (p *ForwardProxy) handleHTTP(w http.ResponseWriter, r *http.Request) {
 	if p.bypass != nil && p.bypass.ShouldBypass(r.Host) {
 		transport = p.directHTTPTransport()
 	} else {
-		routed, routeErr := resolveRoutedOutbound(p.router, p.pool, platName, account, r.Host)
+		routed, routeErr := resolveRoutedOutbound(p.router, p.pool, platName, account, r.Host, nil)
 		if routeErr != nil {
 			lifecycle.setProxyError(routeErr)
 			lifecycle.setHTTPStatus(routeErr.HTTPCode)
@@ -342,6 +353,7 @@ func (p *ForwardProxy) handleCONNECT(w http.ResponseWriter, r *http.Request) {
 			health:      p.health,
 			metricsSink: p.metricsSink,
 			bypass:      p.bypass,
+			dialRetries: p.connectDialRetry,
 		},
 		platName,
 		account,
@@ -372,7 +384,7 @@ func (p *ForwardProxy) handleCONNECT(w http.ResponseWriter, r *http.Request) {
 		lifecycle.setProxyError(ErrUpstreamRequestFailed)
 		lifecycle.setUpstreamError("connect_hijack", errors.New("response writer does not support hijacking"))
 		lifecycle.setHTTPStatus(ErrUpstreamRequestFailed.HTTPCode)
-		prepare.session.recordResult(false, nil)
+		prepare.session.recordResult(false, nil, true)
 		writeProxyError(w, ErrUpstreamRequestFailed)
 		return
 	}
@@ -382,7 +394,7 @@ func (p *ForwardProxy) handleCONNECT(w http.ResponseWriter, r *http.Request) {
 		prepare.session.upstreamConn.Close()
 		lifecycle.setProxyError(ErrUpstreamRequestFailed)
 		lifecycle.setUpstreamError("connect_hijack", err)
-		prepare.session.recordResult(false, err)
+		prepare.session.recordResult(false, err, true)
 		return
 	}
 
@@ -407,6 +419,7 @@ func (p *ForwardProxy) handleCONNECT(w http.ResponseWriter, r *http.Request) {
 	relay := pumpPreparedTunnel(clientConn, clientBuf.Reader, prepare.session, tunnelPumpOptions{
 		requireBidirectionalTraffic: true,
 		onFirstIngressByte:          lifecycle.markFirstByteReceived,
+		firstByteTimeout:            p.tunnelFirstByte,
 	})
 	lifecycle.addIngressBytes(relay.ingressBytes)
 	lifecycle.addEgressBytes(relay.egressBytes)
@@ -415,7 +428,7 @@ func (p *ForwardProxy) handleCONNECT(w http.ResponseWriter, r *http.Request) {
 		lifecycle.setUpstreamError(relay.upstreamStage, relay.upstreamErr)
 	}
 	lifecycle.setNetOK(relay.netOK)
-	prepare.session.recordResult(relay.netOK, relay.upstreamErr)
+	prepare.session.recordResult(relay.netOK, relay.upstreamErr, relay.clientSide)
 }
 
 // shouldRecordForwardCopyFailure decides whether an HTTP response body copy

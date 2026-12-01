@@ -28,6 +28,8 @@ import (
 type proxyE2EEnv struct {
 	pool   *topology.GlobalNodePool
 	router *routing.Router
+	sub    *subscription.Subscription
+	obMgr  *outbound.OutboundManager
 }
 
 func newProxyE2EEnv(t *testing.T) *proxyE2EEnv {
@@ -87,7 +89,49 @@ func newProxyE2EEnv(t *testing.T) *proxyE2EEnv {
 	return &proxyE2EEnv{
 		pool:   pool,
 		router: router,
+		sub:    sub,
+		obMgr:  obMgr,
 	}
+}
+
+// addProxyE2ENode adds another healthy node to the shared platform view.
+func addProxyE2ENode(t *testing.T, env *proxyE2EEnv, raw json.RawMessage, egress netip.Addr) node.Hash {
+	t.Helper()
+
+	hash := node.HashFromRawOptions(raw)
+	env.sub.ManagedNodes().StoreNode(hash, subscription.ManagedNode{Tags: []string{"tag"}})
+	env.pool.AddNodeFromSub(hash, raw, env.sub.ID)
+
+	entry, ok := env.pool.GetEntry(hash)
+	if !ok {
+		t.Fatal("node not found in pool")
+	}
+	env.obMgr.EnsureNodeOutbound(hash)
+	if !entry.HasOutbound() {
+		t.Fatal("outbound should be initialized")
+	}
+	entry.SetEgressIP(egress)
+	entry.LatencyTable.Update("example.com", 20*time.Millisecond, 10*time.Minute)
+	env.pool.RecordResult(hash, true)
+	env.pool.NotifyNodeDirty(hash)
+	return hash
+}
+
+func setProxyE2ENodeDialFunc(
+	t *testing.T,
+	env *proxyE2EEnv,
+	hash node.Hash,
+	dialFunc func(ctx context.Context, network string, dest M.Socksaddr) (net.Conn, error),
+) {
+	t.Helper()
+
+	entry, ok := env.pool.GetEntry(hash)
+	if !ok {
+		t.Fatal("node not found in pool")
+	}
+	ob := &mockOutbound{dialFunc: dialFunc}
+	var wrapped adapter.Outbound = ob
+	entry.Outbound.Store(&wrapped)
 }
 
 func setProxyE2EOutboundDialFunc(
@@ -98,14 +142,7 @@ func setProxyE2EOutboundDialFunc(
 	t.Helper()
 
 	raw := json.RawMessage(`{"type":"stub","server":"127.0.0.1","server_port":1}`)
-	hash := node.HashFromRawOptions(raw)
-	entry, ok := env.pool.GetEntry(hash)
-	if !ok {
-		t.Fatal("node not found in pool")
-	}
-	ob := &mockOutbound{dialFunc: dialFunc}
-	var wrapped adapter.Outbound = ob
-	entry.Outbound.Store(&wrapped)
+	setProxyE2ENodeDialFunc(t, env, node.HashFromRawOptions(raw), dialFunc)
 }
 
 func TestForwardProxy_E2EHTTPSuccess(t *testing.T) {

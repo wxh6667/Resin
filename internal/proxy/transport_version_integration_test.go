@@ -107,7 +107,7 @@ func TestTransportPoolKeepsRealOutboundMode(t *testing.T) {
 			h := add(landSub, landing.raw())
 			healthy(h)
 			router := routing.NewRouter(routing.RouterConfig{Pool: pool, Authorities: func() []string { return nil }, P2CWindow: func() time.Duration { return time.Minute }})
-			a, routeErr := resolveRoutedOutbound(router, pool, "p", "", "example.com:80")
+			a, routeErr := resolveRoutedOutbound(router, pool, "p", "", "example.com:80", nil)
 			if routeErr != nil {
 				t.Fatal(routeErr)
 			}
@@ -118,7 +118,7 @@ func TestTransportPoolKeepsRealOutboundMode(t *testing.T) {
 			pool.ReconcileNodeRole(h)
 			mgr.EnsureNodeOutbound(h)
 			healthy(h)
-			b, routeErr := resolveRoutedOutbound(router, pool, "p", "", "example.com:80")
+			b, routeErr := resolveRoutedOutbound(router, pool, "p", "", "example.com:80", nil)
 			if routeErr != nil {
 				t.Fatal(routeErr)
 			}
