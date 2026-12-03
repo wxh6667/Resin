@@ -347,3 +347,94 @@ func TestCacheRepo_FlushTx_RollbackOnFailure(t *testing.T) {
 		t.Fatalf("expected pre-existing node, got %s", loaded[0].Hash)
 	}
 }
+
+// TestCacheRepo_BatchLoaders verifies hash/compound-key cursors page through
+// rows in order without skipping or duplicating.
+func TestCacheRepo_BatchLoaders(t *testing.T) {
+	repo := newTestCacheRepo(t)
+
+	statics := []model.NodeStatic{
+		{Hash: "aaa", RawOptions: json.RawMessage(`{"type":"a"}`), CreatedAtNs: 1},
+		{Hash: "bbb", RawOptions: json.RawMessage(`{"type":"b"}`), CreatedAtNs: 2},
+		{Hash: "ccc", RawOptions: json.RawMessage(`{"type":"c"}`), CreatedAtNs: 3},
+		{Hash: "ddd", RawOptions: json.RawMessage(`{"type":"d"}`), CreatedAtNs: 4},
+		{Hash: "eee", RawOptions: json.RawMessage(`{"type":"e"}`), CreatedAtNs: 5},
+	}
+	if err := repo.BulkUpsertNodesStatic(statics); err != nil {
+		t.Fatal(err)
+	}
+	var gotStatic []string
+	after := ""
+	for {
+		batch, err := repo.LoadNodesStaticBatch(after, 2)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(batch) == 0 {
+			break
+		}
+		for _, n := range batch {
+			gotStatic = append(gotStatic, n.Hash)
+			after = n.Hash
+		}
+	}
+	if !reflect.DeepEqual(gotStatic, []string{"aaa", "bbb", "ccc", "ddd", "eee"}) {
+		t.Fatalf("static batch order: got %v", gotStatic)
+	}
+
+	dynamics := make([]model.NodeDynamic, 0, 5)
+	for _, s := range statics {
+		dynamics = append(dynamics, model.NodeDynamic{Hash: s.Hash, EgressIP: "203.0.113.1"})
+	}
+	if err := repo.BulkUpsertNodesDynamic(dynamics); err != nil {
+		t.Fatal(err)
+	}
+	var gotDynamic []string
+	after = ""
+	for {
+		batch, err := repo.LoadNodesDynamicBatch(after, 2)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(batch) == 0 {
+			break
+		}
+		for _, n := range batch {
+			gotDynamic = append(gotDynamic, n.Hash)
+			after = n.Hash
+		}
+	}
+	if !reflect.DeepEqual(gotDynamic, []string{"aaa", "bbb", "ccc", "ddd", "eee"}) {
+		t.Fatalf("dynamic batch order: got %v", gotDynamic)
+	}
+
+	subNodes := []model.SubscriptionNode{
+		{SubscriptionID: "s1", NodeHash: "aaa", Tags: []string{"t1"}},
+		{SubscriptionID: "s1", NodeHash: "ccc", Tags: []string{"t2"}},
+		{SubscriptionID: "s2", NodeHash: "aaa", Tags: []string{"t3"}},
+		{SubscriptionID: "s2", NodeHash: "bbb", Tags: []string{"t4"}, Evicted: true},
+		{SubscriptionID: "s3", NodeHash: "aaa", Tags: []string{"t5"}},
+	}
+	if err := repo.BulkUpsertSubscriptionNodes(subNodes); err != nil {
+		t.Fatal(err)
+	}
+	var gotSub []string
+	afterSub, afterHash := "", ""
+	for {
+		batch, err := repo.LoadSubscriptionNodesBatch(afterSub, afterHash, 2)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(batch) == 0 {
+			break
+		}
+		for _, sn := range batch {
+			gotSub = append(gotSub, sn.SubscriptionID+"/"+sn.NodeHash)
+			afterSub, afterHash = sn.SubscriptionID, sn.NodeHash
+		}
+	}
+	wantSub := []string{"s1/aaa", "s1/ccc", "s2/aaa", "s2/bbb", "s3/aaa"}
+	if !reflect.DeepEqual(gotSub, wantSub) {
+		t.Fatalf("subscription batch order: got %v, want %v", gotSub, wantSub)
+	}
+}

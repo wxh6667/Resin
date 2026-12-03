@@ -2,6 +2,8 @@ package service
 
 import (
 	"net/netip"
+	"slices"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -522,5 +524,82 @@ func TestProbeEgress_ReturnsRegion(t *testing.T) {
 	}
 	if got.Region != "jp" {
 		t.Fatalf("region: got %q, want %q", got.Region, "jp")
+	}
+}
+
+// TestListNodePage_PaginatesWithoutMaterializingFullList verifies that the
+// paged path returns the same ordering as the full list while only building
+// summaries for the requested page.
+func TestListNodePage_PaginatesWithoutMaterializingFullList(t *testing.T) {
+	subMgr := topology.NewSubscriptionManager()
+	pool := newNodeListTestPool(subMgr)
+	sub := subscription.NewSubscription("sub", "sub", "https://example.com", true, false)
+	subMgr.Register(sub)
+
+	addRoutableNodeForSubscriptionWithTag(t, pool, sub, []byte(`{"type":"page-a"}`), "203.0.113.1", "b-tag")
+	addRoutableNodeForSubscriptionWithTag(t, pool, sub, []byte(`{"type":"page-b"}`), "203.0.113.2", "a-tag")
+	addRoutableNodeForSubscriptionWithTag(t, pool, sub, []byte(`{"type":"page-c"}`), "203.0.113.1", "c-tag")
+
+	cp := &ControlPlaneService{Pool: pool, SubMgr: subMgr, GeoIP: &geoip.Service{}}
+
+	full, err := cp.ListNodes(NodeFilters{})
+	if err != nil {
+		t.Fatalf("ListNodes: %v", err)
+	}
+	if len(full) != 3 {
+		t.Fatalf("full list: got %d nodes, want 3", len(full))
+	}
+	slices.SortStableFunc(full, func(a, b NodeSummary) int {
+		c := strings.Compare(a.DisplayTag, b.DisplayTag)
+		if c == 0 {
+			c = strings.Compare(a.NodeHash, b.NodeHash)
+		}
+		return c
+	})
+
+	page, err := cp.ListNodePage(NodeFilters{}, "tag", "asc", 0, 2)
+	if err != nil {
+		t.Fatalf("ListNodePage: %v", err)
+	}
+	if page.Total != 3 {
+		t.Fatalf("total: got %d, want 3", page.Total)
+	}
+	if len(page.Items) != 2 {
+		t.Fatalf("page size: got %d, want 2", len(page.Items))
+	}
+	if page.UniqueEgressIPs != 2 {
+		t.Fatalf("unique egress IPs: got %d, want 2", page.UniqueEgressIPs)
+	}
+	if page.UniqueHealthyEgressIPs != 2 {
+		t.Fatalf("unique healthy egress IPs: got %d, want 2", page.UniqueHealthyEgressIPs)
+	}
+	for i := range page.Items {
+		if page.Items[i].NodeHash != full[i].NodeHash {
+			t.Fatalf("page[%d]: got %s, want %s", i, page.Items[i].NodeHash, full[i].NodeHash)
+		}
+	}
+
+	page2, err := cp.ListNodePage(NodeFilters{}, "tag", "asc", 2, 2)
+	if err != nil {
+		t.Fatalf("ListNodePage offset: %v", err)
+	}
+	if len(page2.Items) != 1 || page2.Items[0].NodeHash != full[2].NodeHash {
+		t.Fatalf("second page should hold the last node")
+	}
+
+	desc, err := cp.ListNodePage(NodeFilters{}, "tag", "desc", 0, 1)
+	if err != nil {
+		t.Fatalf("ListNodePage desc: %v", err)
+	}
+	if len(desc.Items) != 1 || desc.Items[0].NodeHash != full[2].NodeHash {
+		t.Fatalf("desc first item: got %+v, want %s", desc.Items, full[2].NodeHash)
+	}
+
+	past, err := cp.ListNodePage(NodeFilters{}, "tag", "asc", 10, 2)
+	if err != nil {
+		t.Fatalf("ListNodePage past end: %v", err)
+	}
+	if len(past.Items) != 0 || past.Items == nil {
+		t.Fatalf("past-end page must be an empty slice, got %#v", past.Items)
 	}
 }

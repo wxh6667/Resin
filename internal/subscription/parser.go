@@ -102,6 +102,116 @@ func (p *GeneralSubscriptionParser) Parse(data []byte) ([]ParsedNode, error) {
 	return nil, fmt.Errorf("subscription: unsupported format or no supported nodes found")
 }
 
+// ParseGeneralSubscriptionStream parses subscription content and invokes emit
+// for each supported node. Unlike Parse it does not retain the full []ParsedNode
+// slice, which matters at million-node scale.
+func ParseGeneralSubscriptionStream(data []byte, emit func(ParsedNode) bool) (int, error) {
+	return NewGeneralSubscriptionParser().ParseStream(data, emit)
+}
+
+// ParseStream is the streaming counterpart of Parse. For base64-wrapped
+// URI-line subscriptions (the dominant large-subscription format) it decodes
+// once to bytes and parses line by line, avoiding the intermediate string,
+// whitespace-normalized text and full node slice that made a million-node
+// refresh exceed the memory limit.
+func (p *GeneralSubscriptionParser) ParseStream(data []byte, emit func(ParsedNode) bool) (int, error) {
+	normalized := normalizeInput(data)
+	if len(normalized) == 0 {
+		return 0, fmt.Errorf("subscription: empty response")
+	}
+
+	if decoded, ok := decodeBase64SubscriptionBytes(normalized); ok {
+		if count, recognized := streamURILines(decoded, emit); recognized {
+			return count, nil
+		}
+		attempt, err := parseSubscriptionContent(decoded)
+		if err != nil {
+			return 0, err
+		}
+		if attempt.recognized {
+			return emitParsedNodes(attempt.nodes, emit), nil
+		}
+	}
+
+	attempt, err := parseSubscriptionContent(normalized)
+	if err != nil {
+		return 0, err
+	}
+	if attempt.recognized {
+		return emitParsedNodes(attempt.nodes, emit), nil
+	}
+
+	return 0, fmt.Errorf("subscription: unsupported format or no supported nodes found")
+}
+
+func emitParsedNodes(nodes []ParsedNode, emit func(ParsedNode) bool) int {
+	for i, n := range nodes {
+		if !emit(n) {
+			return i
+		}
+	}
+	return len(nodes)
+}
+
+// decodeBase64SubscriptionBytes detects and decodes a base64-wrapped
+// subscription without converting it to a string first. Whitespace is stripped
+// during the copy, and decoding writes straight into a byte buffer.
+func decodeBase64SubscriptionBytes(data []byte) ([]byte, bool) {
+	compact := make([]byte, 0, len(data))
+	for _, b := range data {
+		switch b {
+		case ' ', '\t', '\r', '\n':
+			continue
+		}
+		compact = append(compact, b)
+	}
+	if !looksLikeBase64Bytes(compact) {
+		return nil, false
+	}
+	decoded, ok := decodeBase64BytesRelaxed(compact)
+	if !ok || !utf8.Valid(decoded) {
+		return nil, false
+	}
+	return decoded, true
+}
+
+func looksLikeBase64Bytes(s []byte) bool {
+	if len(s) < 24 || len(s)%4 == 1 {
+		return false
+	}
+	for _, r := range s {
+		switch {
+		case r >= 'a' && r <= 'z':
+		case r >= 'A' && r <= 'Z':
+		case r >= '0' && r <= '9':
+		case r == '+' || r == '/' || r == '-' || r == '_' || r == '=':
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+func decodeBase64BytesRelaxed(src []byte) ([]byte, bool) {
+	if len(src) == 0 {
+		return nil, false
+	}
+	padded := src
+	if rem := len(src) % 4; rem != 0 {
+		padded = make([]byte, len(src), len(src)+4-rem)
+		copy(padded, src)
+		padded = append(padded, bytes.Repeat([]byte("="), 4-rem)...)
+	}
+	dst := make([]byte, base64.StdEncoding.DecodedLen(len(padded)))
+	if n, err := base64.StdEncoding.Decode(dst, padded); err == nil {
+		return dst[:n], true
+	}
+	if n, err := base64.URLEncoding.Decode(dst, padded); err == nil {
+		return dst[:n], true
+	}
+	return nil, false
+}
+
 func parseSubscriptionContent(data []byte) (parseAttempt, error) {
 	trimmed := bytes.TrimSpace(data)
 	if len(trimmed) == 0 {
@@ -1894,79 +2004,108 @@ func parseURILineSubscription(text string) ([]ParsedNode, bool) {
 	var nodes []ParsedNode
 	recognized := false
 	for _, rawLine := range strings.Split(text, "\n") {
-		line := strings.TrimSpace(rawLine)
-		if line == "" || strings.HasPrefix(line, "#") {
-			continue
-		}
-
-		lower := strings.ToLower(line)
-		var (
-			node      ParsedNode
-			ok        bool
-			extraNode []ParsedNode
-		)
-		switch {
-		case strings.HasPrefix(lower, "vmess://"):
-			recognized = true
-			node, ok = parseVmessURI(line)
-		case strings.HasPrefix(lower, "vmess1://"):
-			recognized = true
-			node, ok = parseVmess1URI(line)
-		case strings.HasPrefix(lower, "vless://"):
-			recognized = true
-			node, ok = parseVlessURI(line)
-		case strings.HasPrefix(lower, "trojan://"):
-			recognized = true
-			node, ok = parseTrojanURI(line)
-		case strings.HasPrefix(lower, "ss://"):
-			recognized = true
-			node, ok = parseSSURI(line)
-		case strings.HasPrefix(lower, "hysteria2://"):
-			recognized = true
-			node, ok = parseHysteria2URI(line)
-		case strings.HasPrefix(lower, "hy2://"):
-			recognized = true
-			node, ok = parseHysteria2URI(line)
-		case strings.HasPrefix(lower, "ssd://"):
-			recognized = true
-			extraNode, ok = parseSSDURI(line)
-		case strings.HasPrefix(lower, "socks://"):
-			recognized = true
-			node, ok = parseSocksURI(line)
-			if !ok {
-				node, ok = parseProxyURI(line)
-			}
-		case strings.HasPrefix(lower, "tg://socks"),
-			strings.HasPrefix(lower, "https://t.me/socks"),
-			strings.HasPrefix(lower, "tg://http"),
-			strings.HasPrefix(lower, "https://t.me/http"),
-			strings.HasPrefix(lower, "https://t.me/https"):
-			recognized = true
-			node, ok = parseTelegramProxyURI(line)
-		case strings.HasPrefix(lower, "netch://"):
-			recognized = true
-			node, ok = parseNetchURI(line)
-		case strings.HasPrefix(lower, "http://"),
-			strings.HasPrefix(lower, "https://"),
-			strings.HasPrefix(lower, "socks5://"),
-			strings.HasPrefix(lower, "socks5h://"):
-			recognized = true
-			node, ok = parseProxyURI(line)
-		default:
-			node, ok = parsePlainHTTPProxyLine(line)
-			if ok {
-				recognized = true
-			}
-		}
-		if len(extraNode) > 0 {
-			nodes = append(nodes, extraNode...)
-			continue
-		}
-		if ok {
-			nodes = append(nodes, node)
-		}
+		lineNodes, lineRecognized := parseURILine(rawLine)
+		recognized = recognized || lineRecognized
+		nodes = append(nodes, lineNodes...)
 	}
 	return nodes, recognized
+}
+
+// parseURILine parses one subscription line. It returns every node the line
+// expands to (most lines produce exactly one) and whether the scheme was
+// recognized as a supported subscription format. Kept separate from the
+// line-list parser so large subscriptions can stream line by line without
+// building the full node slice.
+func parseURILine(rawLine string) ([]ParsedNode, bool) {
+	line := strings.TrimSpace(rawLine)
+	if line == "" || strings.HasPrefix(line, "#") {
+		return nil, false
+	}
+
+	lower := strings.ToLower(line)
+	recognized := false
+	var (
+		node      ParsedNode
+		ok        bool
+		extraNode []ParsedNode
+	)
+	switch {
+	case strings.HasPrefix(lower, "vmess://"):
+		recognized = true
+		node, ok = parseVmessURI(line)
+	case strings.HasPrefix(lower, "vmess1://"):
+		recognized = true
+		node, ok = parseVmess1URI(line)
+	case strings.HasPrefix(lower, "vless://"):
+		recognized = true
+		node, ok = parseVlessURI(line)
+	case strings.HasPrefix(lower, "trojan://"):
+		recognized = true
+		node, ok = parseTrojanURI(line)
+	case strings.HasPrefix(lower, "ss://"):
+		recognized = true
+		node, ok = parseSSURI(line)
+	case strings.HasPrefix(lower, "hysteria2://"):
+		recognized = true
+		node, ok = parseHysteria2URI(line)
+	case strings.HasPrefix(lower, "hy2://"):
+		recognized = true
+		node, ok = parseHysteria2URI(line)
+	case strings.HasPrefix(lower, "ssd://"):
+		recognized = true
+		extraNode, ok = parseSSDURI(line)
+	case strings.HasPrefix(lower, "socks://"):
+		recognized = true
+		node, ok = parseSocksURI(line)
+		if !ok {
+			node, ok = parseProxyURI(line)
+		}
+	case strings.HasPrefix(lower, "tg://socks"),
+		strings.HasPrefix(lower, "https://t.me/socks"),
+		strings.HasPrefix(lower, "tg://http"),
+		strings.HasPrefix(lower, "https://t.me/http"),
+		strings.HasPrefix(lower, "https://t.me/https"):
+		recognized = true
+		node, ok = parseTelegramProxyURI(line)
+	case strings.HasPrefix(lower, "netch://"):
+		recognized = true
+		node, ok = parseNetchURI(line)
+	case strings.HasPrefix(lower, "http://"),
+		strings.HasPrefix(lower, "https://"),
+		strings.HasPrefix(lower, "socks5://"),
+		strings.HasPrefix(lower, "socks5h://"):
+		recognized = true
+		node, ok = parseProxyURI(line)
+	default:
+		node, ok = parsePlainHTTPProxyLine(line)
+		if ok {
+			recognized = true
+		}
+	}
+	if len(extraNode) > 0 {
+		return extraNode, recognized
+	}
+	if ok {
+		return []ParsedNode{node}, recognized
+	}
+	return nil, recognized
+}
+
+// streamURILines parses a URI-line list directly from decoded bytes. Lines are
+// converted one at a time; no full-text copy or complete []ParsedNode slice is
+// retained. emit receives nodes in order and may stop early by returning false.
+func streamURILines(decoded []byte, emit func(ParsedNode) bool) (count int, recognized bool) {
+	for _, rawLine := range bytes.Split(decoded, []byte("\n")) {
+		lineNodes, lineRecognized := parseURILine(string(rawLine))
+		recognized = recognized || lineRecognized
+		for _, n := range lineNodes {
+			count++
+			if !emit(n) {
+				return count, recognized
+			}
+		}
+	}
+	return count, recognized
 }
 
 func parsePlainHTTPProxyLine(line string) (ParsedNode, bool) {

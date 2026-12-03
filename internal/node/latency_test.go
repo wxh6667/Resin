@@ -203,3 +203,39 @@ func TestAverageEWMAForDomainsMs_NoMatches(t *testing.T) {
 		t.Fatal("expected no average when no domains match")
 	}
 }
+
+// TestLatencyTable_RegularPartitionAllocatedLazily verifies that a fresh table
+// does not allocate the bounded regular partition until a regular-domain
+// sample is written. At million-node scale the eager allocation alone cost
+// over 1GB, and most nodes never record a sample.
+func TestLatencyTable_RegularPartitionAllocatedLazily(t *testing.T) {
+	lt := NewLatencyTable(16)
+	if lt.regular != nil {
+		t.Fatal("regular partition must start unallocated")
+	}
+	if lt.Size() != 0 {
+		t.Fatal("new table should be empty")
+	}
+	if _, ok := lt.GetDomainStats("example.com"); ok {
+		t.Fatal("unexpected stats in a fresh table")
+	}
+
+	// Authority samples stay in the resident partition and must not force the
+	// regular partition to be allocated.
+	lt.UpdateClassified("gstatic.com", 20*time.Millisecond, 30*time.Second, true)
+	if lt.regular != nil {
+		t.Fatal("authority write must not allocate the regular partition")
+	}
+
+	// A regular sample allocates the bounded partition exactly once.
+	lt.Update("example.com", 100*time.Millisecond, 30*time.Second)
+	if lt.regular == nil {
+		t.Fatal("regular partition should be allocated after a regular write")
+	}
+	if len(lt.regular) != 16 {
+		t.Fatalf("regular partition size: got %d, want 16", len(lt.regular))
+	}
+	if lt.Size() != 2 {
+		t.Fatalf("size: got %d, want 2", lt.Size())
+	}
+}

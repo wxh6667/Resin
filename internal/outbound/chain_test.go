@@ -165,7 +165,7 @@ func TestChainProxyRealRelaySwitchAndRoleChange(t *testing.T) {
 	if jumpA.hits.Load() != 1+stableFetches || jumpB.hits.Load() != 2 || landing.hits.Load() != 4+stableFetches {
 		t.Fatal("mode change did not choose the correct native outbound")
 	}
-	if e.Outbound.Load() == stable || string(e.RawOptions) != string(landingRaw) {
+	if e.Outbound.Load() == stable || string(e.RawOptions()) != string(landingRaw) {
 		t.Fatal("mode change failed to replace outbound or mutated node identity")
 	}
 	// Concurrent requests use the current immutable outbound.

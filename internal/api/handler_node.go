@@ -146,29 +146,29 @@ func HandleListNodes(cp *service.ControlPlaneService) http.HandlerFunc {
 			filters.ProbedSince = &t
 		}
 
-		nodes, err := cp.ListNodes(filters)
-		if err != nil {
-			writeServiceError(w, err)
-			return
-		}
-
 		sorting, ok := parseSortingOrWriteInvalid(w, r, []string{"tag", "created_at", "failure_count", "region"}, "tag", "asc")
 		if !ok {
 			return
 		}
-		sortNodeSummaries(nodes, sorting)
-
 		pg, ok := parsePaginationOrWriteInvalid(w, r)
 		if !ok {
 			return
 		}
+
+		// Filter/sort/paginate in the service so only the requested page is
+		// materialized; a 100k-node pool must not build every summary per call.
+		page, err := cp.ListNodePage(filters, sorting.SortBy, sorting.SortOrder, pg.Offset, pg.Limit)
+		if err != nil {
+			writeServiceError(w, err)
+			return
+		}
 		WriteJSON(w, http.StatusOK, nodeListPageResponse{
-			Items:                  PaginateSlice(nodes, pg),
-			Total:                  len(nodes),
+			Items:                  page.Items,
+			Total:                  page.Total,
 			Limit:                  pg.Limit,
 			Offset:                 pg.Offset,
-			UniqueEgressIPs:        countUniqueEgressIPs(nodes),
-			UniqueHealthyEgressIPs: countUniqueHealthyAndEnabledEgressIPs(nodes),
+			UniqueEgressIPs:        page.UniqueEgressIPs,
+			UniqueHealthyEgressIPs: page.UniqueHealthyEgressIPs,
 		})
 	}
 }

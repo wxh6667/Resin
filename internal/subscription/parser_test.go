@@ -1,6 +1,7 @@
 package subscription
 
 import (
+	"bytes"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
@@ -3083,4 +3084,53 @@ func containsAnyString(values []any, expected string) bool {
 		}
 	}
 	return false
+}
+
+// TestParseGeneralSubscriptionStream_MatchesParse verifies the streaming entry
+// point produces exactly the same nodes as the non-streaming parser for both
+// plain and base64-wrapped URI-line subscriptions.
+func TestParseGeneralSubscriptionStream_MatchesParse(t *testing.T) {
+	lines := []string{
+		"trojan://password@example.com:443?allowInsecure=1&type=ws&sni=example.com#Trojan%20Node",
+		"vless://26a1d547-b031-4139-9fc5-6671e1d0408a@example.com:443?type=tcp&security=tls&sni=example.com#VLESS%20Node",
+		"# comment line",
+		"",
+	}
+	plain := []byte(strings.Join(lines, "\n"))
+	encoded := []byte(base64.StdEncoding.EncodeToString(plain))
+
+	for _, tc := range []struct {
+		name string
+		body []byte
+	}{
+		{"plain", plain},
+		{"base64", encoded},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			want, err := ParseGeneralSubscription(tc.body)
+			if err != nil {
+				t.Fatalf("Parse: %v", err)
+			}
+			if len(want) != 2 {
+				t.Fatalf("Parse returned %d nodes, want 2", len(want))
+			}
+
+			var got []ParsedNode
+			count, err := ParseGeneralSubscriptionStream(tc.body, func(p ParsedNode) bool {
+				got = append(got, p)
+				return true
+			})
+			if err != nil {
+				t.Fatalf("ParseStream: %v", err)
+			}
+			if count != len(want) || len(got) != len(want) {
+				t.Fatalf("count=%d len=%d, want %d", count, len(got), len(want))
+			}
+			for i := range want {
+				if want[i].Tag != got[i].Tag || !bytes.Equal(want[i].RawOptions, got[i].RawOptions) {
+					t.Fatalf("node %d mismatch:\nwant %+v\ngot  %+v", i, want[i], got[i])
+				}
+			}
+		})
+	}
 }

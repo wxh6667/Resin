@@ -3,6 +3,7 @@ package topology
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"log"
 	"runtime"
 	"slices"
@@ -398,9 +399,22 @@ func (s *SubscriptionScheduler) UpdateSubscription(sub *subscription.Subscriptio
 	stat.FetchMS = fetchDuration.Milliseconds()
 	stat.Bytes = len(body)
 
-	// 2. Parse (lock-free).
+	// 2. Parse and build the refreshed view in one streaming pass (lock-free).
+	// Streaming avoids the full []ParsedNode plus the extra string/byte copies
+	// of the generic parser, which dominate memory on million-node refreshes.
 	started = time.Now()
-	parsed, err := subscription.ParseGeneralSubscription(body)
+	refreshedManagedNodes := subscription.NewManagedNodes()
+	rawByHash := make(map[node.Hash][]byte)
+	parsedCount, err := subscription.ParseGeneralSubscriptionStream(body, func(p subscription.ParsedNode) bool {
+		h := node.HashFromRawOptions(p.RawOptions)
+		existing, _ := refreshedManagedNodes.LoadNode(h)
+		existing.Tags = append(existing.Tags, p.Tag)
+		refreshedManagedNodes.StoreNode(h, existing)
+		if _, ok := rawByHash[h]; !ok {
+			rawByHash[h] = p.RawOptions
+		}
+		return true
+	})
 	if err != nil {
 		stat.ParseMS = time.Since(started).Milliseconds()
 		stat.Error = "parse: " + err.Error()
@@ -409,20 +423,10 @@ func (s *SubscriptionScheduler) UpdateSubscription(sub *subscription.Subscriptio
 	}
 	parseDuration := time.Since(started)
 	stat.ParseMS = parseDuration.Milliseconds()
-	stat.Parsed = len(parsed)
-
-	// 3. Build refreshed managed nodes map (lock-free, pure computation).
-	refreshedManagedNodes := subscription.NewManagedNodes()
-	rawByHash := make(map[node.Hash][]byte)
-	for _, p := range parsed {
-		h := node.HashFromRawOptions(p.RawOptions)
-		existing, _ := refreshedManagedNodes.LoadNode(h)
-		existing.Tags = append(existing.Tags, p.Tag)
-		refreshedManagedNodes.StoreNode(h, existing)
-		if _, ok := rawByHash[h]; !ok {
-			rawByHash[h] = p.RawOptions
-		}
-	}
+	stat.Parsed = parsedCount
+	// Release the downloaded/normalized body before the apply phase so the
+	// peak does not hold both the raw subscription and the merged views.
+	body = nil
 
 	// 4. Diff, swap, add/remove — under lock.
 	applied := false
@@ -493,7 +497,7 @@ func (s *SubscriptionScheduler) UpdateSubscription(sub *subscription.Subscriptio
 			raw := rawByHash[h]
 			if len(raw) == 0 {
 				if entry, ok := s.pool.GetEntry(h); ok {
-					raw = entry.RawOptions
+					raw = entry.RawOptions()
 				}
 			}
 			if len(raw) == 0 {
@@ -519,7 +523,7 @@ func (s *SubscriptionScheduler) UpdateSubscription(sub *subscription.Subscriptio
 			// the dominant cost on large pools. Skip when neither the raw
 			// options nor the subscription tags changed.
 			newRaw := rawByHash[h]
-			rawChanged := len(newRaw) > 0 && !bytes.Equal(newRaw, entry.RawOptions)
+			rawChanged := len(newRaw) > 0 && !bytes.Equal(newRaw, entry.RawOptions())
 			oldManaged, _ := old.LoadNode(h)
 			tagsChanged := !slices.Equal(oldManaged.Tags, managed.Tags)
 			if !rawChanged && !tagsChanged {
@@ -528,7 +532,7 @@ func (s *SubscriptionScheduler) UpdateSubscription(sub *subscription.Subscriptio
 			}
 			raw := newRaw
 			if len(raw) == 0 {
-				raw = entry.RawOptions
+				raw = entry.RawOptions()
 			}
 			s.pool.AddNodeFromSub(h, raw, sub.ID)
 		}
@@ -556,7 +560,7 @@ func (s *SubscriptionScheduler) UpdateSubscription(sub *subscription.Subscriptio
 	log.Printf(
 		"[scheduler] refreshed %s: fetch=%s parse=%s apply=%s bytes=%d parsed=%d added=%d kept=%d kept_unchanged=%d removed=%d",
 		sub.ID, fetchDuration, parseDuration, applyDuration,
-		len(body), len(parsed), addedCount, keptCount, unchangedCount, removedCount,
+		stat.Bytes, parsedCount, addedCount, keptCount, unchangedCount, removedCount,
 	)
 
 	if s.onSubUpdated != nil {
@@ -680,7 +684,7 @@ func (s *SubscriptionScheduler) RenameSubscription(sub *subscription.Subscriptio
 			}
 			entry, ok := s.pool.GetEntry(h)
 			if ok {
-				s.pool.AddNodeFromSub(h, entry.RawOptions, sub.ID)
+				s.pool.AddNodeFromSub(h, json.RawMessage(entry.RawOptions()), sub.ID)
 			}
 			return true
 		})

@@ -1,7 +1,10 @@
 package node
 
 import (
+	"bytes"
+	"compress/gzip"
 	"encoding/json"
+	"io"
 	"net/netip"
 	"regexp"
 	"strings"
@@ -34,9 +37,13 @@ func (f TagFilter) Empty() bool {
 // Static fields are set at creation; dynamic fields use atomics or mutex.
 type NodeEntry struct {
 	// --- Static (immutable after creation) ---
-	Hash       Hash
-	RawOptions json.RawMessage
-	CreatedAt  time.Time
+	Hash Hash
+	// rawStore holds the node options. Large option blobs are gzip-compressed
+	// to keep a million-node pool within the memory budget; use RawOptions()
+	// to read them. The stored bytes are immutable after creation.
+	rawStore      []byte
+	rawCompressed bool
+	CreatedAt     time.Time
 
 	// --- Dynamic (guarded by mu) ---
 	mu              sync.RWMutex
@@ -81,16 +88,72 @@ type NodeEntry struct {
 // partition in the per-domain latency table.
 // Pass 0 to skip latency table initialization (e.g. in tests that don't need it).
 func NewNodeEntry(hash Hash, rawOptions json.RawMessage, createdAt time.Time, maxLatencyTableEntries int) *NodeEntry {
+	stored, compressed := compressRawOptions(rawOptions)
 	e := &NodeEntry{
-		Hash:       hash,
-		RawOptions: rawOptions,
-		CreatedAt:  createdAt,
+		Hash:          hash,
+		rawStore:      stored,
+		rawCompressed: compressed,
+		CreatedAt:     createdAt,
 	}
 	e.routingState.Store(nextRoutingVersion.Add(1) << 2)
 	if maxLatencyTableEntries > 0 {
 		e.LatencyTable = NewLatencyTable(maxLatencyTableEntries)
 	}
 	return e
+}
+
+// rawOptionsCompressMinLen avoids gzip overhead for tiny option blobs where the
+// header would outweigh the savings.
+const rawOptionsCompressMinLen = 256
+
+// RawOptions returns the node's raw options, transparently decompressing the
+// stored form. The returned slice is freshly allocated when decompression is
+// needed; callers must not mutate it.
+func (e *NodeEntry) RawOptions() []byte {
+	if e == nil {
+		return nil
+	}
+	if !e.rawCompressed {
+		return e.rawStore
+	}
+	raw, err := decompressRawOptions(e.rawStore)
+	if err != nil {
+		return nil
+	}
+	return raw
+}
+
+func compressRawOptions(raw []byte) ([]byte, bool) {
+	if len(raw) < rawOptionsCompressMinLen {
+		return raw, false
+	}
+	var buf bytes.Buffer
+	buf.Grow(len(raw) / 2)
+	zw, err := gzip.NewWriterLevel(&buf, gzip.BestSpeed)
+	if err != nil {
+		return raw, false
+	}
+	if _, err := zw.Write(raw); err != nil {
+		_ = zw.Close()
+		return raw, false
+	}
+	if err := zw.Close(); err != nil {
+		return raw, false
+	}
+	compressed := buf.Bytes()
+	if len(compressed) >= len(raw) {
+		return raw, false
+	}
+	return compressed, true
+}
+
+func decompressRawOptions(compressed []byte) ([]byte, error) {
+	zr, err := gzip.NewReader(bytes.NewReader(compressed))
+	if err != nil {
+		return nil, err
+	}
+	defer zr.Close()
+	return io.ReadAll(zr)
 }
 
 // SubscriptionIDs returns a copy of the subscription ID slice (thread-safe).

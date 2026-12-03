@@ -256,7 +256,7 @@ No available proxy nodes
 	* RoutingRole / RoutingVersion：从订阅归属聚合的节点角色与出站模式版本。节点创建和普通/链式模式切换时分配进程内唯一、非零的版本；线路与普通节点共享普通出站模式。
 	* --- Dynamic information ---
 	* FailureCount：连续失败的次数。
-  * LatencyTable：极简内存结构，分为 **Authority 常驻区** 与 **普通站点 LRU 区**。普通站点 LRU 区大小由 `RESIN_MAX_LATENCY_TABLE_ENTRIES` 控制，使用 eTLD+1 域名作为索引，记录各站点的节点延迟。使用 TD-EWMA 维护。
+  * LatencyTable：极简内存结构，分为 **Authority 常驻区** 与 **普通站点 LRU 区**。普通站点 LRU 区大小由 `RESIN_MAX_LATENCY_TABLE_ENTRIES` 控制，使用 eTLD+1 域名作为索引，记录各站点的节点延迟。使用 TD-EWMA 维护。普通站点区**首次写入时才分配**；未产生任何普通站点样本的节点（尤其死节点）不占用这块固定内存，百万节点规模下可节省约 1GB。
     * 具体索引实现：用 `xxh3(domain)` 的 64-bit key 做匹配，不再做碰撞校验。这是有意的内存/性能取舍，接受极低概率的 hash 碰撞，代价仅仅是节点随机路由的时候，延迟分数有极低的概率有误差。
     * 普通站点区的淘汰语义是“近似 LRU”而非严格 LRU：读取触摸有写节流（最小触摸间隔 100ms），短间隔高频读取不会每次都会刷新最近访问时间。
     * DomainLatencyStats 包含 Latency 与 LastUpdated 两个字段。
@@ -268,7 +268,7 @@ No available proxy nodes
   * CircuitOpenSince：空表示节点未熔断；非空则表示进入熔断状态，具体值是熔断开始的时间。
 	* --- Static information ---
 	* NodeHash：节点的 Hash。
-	* RawOptions：节点的原始配置 JSON 数据。
+	* RawOptions：节点的原始配置 JSON 数据。内存中大于 256 字节的配置用 gzip 压缩存储，通过 `RawOptions()` 透明解压读取；持久化格式不变。百万节点规模下显著降低常驻内存。
 	* LastError：节点的错误信息。例如 RawOptions JSON 解析错误、Outbound 启动失败等。
 	* CreatedAt：节点的创建时间。指的是节点首次被添加到全局池的时间。程序重启不变。
 	* SubscriptionIDs：一个 slice。表示持有该节点的订阅 ID 集合。
@@ -362,7 +362,7 @@ Resin 从订阅中获取节点配置。
 
 解析结果会过滤出 Resin 支持的出站类型：socks、http、shadowsocks、vmess、trojan、wireguard、hysteria、vless、shadowtls、tuic、hysteria2、anytls、tor、ssh、naive，并返回节点原始 JSON 数据（`RawOptions`）及原始 Tag。
 
-统一使用 `ParseGeneralSubscription` 作为订阅解析入口。
+统一使用 `ParseGeneralSubscription` 作为订阅解析入口。更新订阅时使用流式入口 `ParseGeneralSubscriptionStream`：它对 base64 包裹的 URI 行列表直接按字节解码并逐行回调，不保留完整 `[]ParsedNode`、不构造多份全文副本，避免百万节点订阅在解析阶段产生超过内存上限的峰值。
 
 #### 订阅的更新
 后台有一个订阅更新服务，每 13～17 秒扫描所有订阅。如果未来 15 秒内，订阅将达到或者已达到 UpdateInterval 时间没有更新（对比 LastChecked）会进行更新。
@@ -370,6 +370,7 @@ Resin 从订阅中获取节点配置。
 无论更新下载成功还是失败，都会更新 LastChecked。
 如果更新下载失败，记录 LastError。现有节点保持不变。
 如果更新下载成功，更新 LastUpdated，并执行以下逻辑：
+0. 解析与视图构建合并为一个流式过程：每解析出一个节点就计算 Hash 并写入 `newManagedNodes` 与 `rawByHash`，不保留完整解析结果；应用前释放原始订阅内容，控制百万节点更新的峰值内存。
 1. 解析新下载的节点列表，构建 `newManagedNodes` (Hash -> Tags)。
 2. 保存旧视图 `oldManagedNodes := ManagedNodes`，并比较 `newManagedNodes` 与 `oldManagedNodes` 的 **Hash Set**。
 3. 原子替换 `ManagedNodes = newManagedNodes`。
@@ -497,6 +498,11 @@ ProbeManager 采用 **双优先级队列 + 固定 worker 池** 的调度模型�
 * **执行**：定期扫描器只负责把待探测节点入队；固定数量 worker 异步消费并执行探测。
 * **优先级**：支持高/普通双队列。高队列非空时仍有 10% 概率抽取普通队列，避免普通任务长期饥饿。当前可路由节点的延迟/权威探测、新节点出口探测、链式恢复与即时探测走高级队列，避免被数万熔断节点的周期重试堵住；熔断节点的周期探测走普通队列。
 * **熔断节点反馈**：已熔断节点再次探测失败时只推进尝试时间与错误信息，不再累加 `FailureCount`，避免死节点池反复触发状态写入；成功探测仍立即恢复并输出恢复日志。熔断节点的周期失败日志被抑制，状态迁移与指标仍完整记录。
+* **死节点探测退避（黑名单）**：熔断节点的周期探测间隔随连续熔断时长逐级放大（1 小时起 2×/4×/8×/24×，连续熔断超过 7 天后为 168×、即每周一次，上限 7 天）。10 万~百万级免费节点池里绝大多数节点长期死亡，固定 worker 池不应被它们的周期重试占满；即时探测（API 操作、新节点、线路恢复）不受退避影响，节点复活后的恢复延迟不变。该退避即“黑名单”语义：长期死节点只保留极低频的自愈机会。
+* **死节点驱逐**：ephemeral 订阅按 `EvictDelay` 将连续熔断节点标记 `Evicted` 并移出全局池引用；驱逐状态持久化，订阅刷新不会把已驱逐节点重新加回池。这是百万级节点规模下控制常驻内存的主要机制，池规模最终收敛到可用节点数量级。
+* **死节点出站回收**：对探测前已处于熔断状态、且本次探测仍失败的节点，探测结束后释放其出站实例，下一轮（退避后）探测再由 `EnsureOutbound` 重建。否则每个死节点都会常驻一个完整 sing-box 出站实例，成为 10 万节点池的主要内存开销。恢复路径与并发安全不受影响：熔断节点不可路由，释放与重建都在探测链路内串行发生。
+* **失败日志限流**：节点级首次失败日志按分钟窗口限流（默认 20 条），超出部分计数并汇总输出，避免大批新死节点首轮探测刷爆 journal。
+* **扫描分片**：健康节点每轮扫描以保持 30 秒路由新鲜度；熔断死节点按 Hash 分 8 片轮转，每轮只评估一片。百万级死节点池的单轮到期计算量因此降到 1/8，而退避间隔至少 1 小时，几轮的分片延迟不影响调度。
 * **限流**：异步并发由 worker 数量决定；同步探测接口（需要立即返回结果）不走异步队列限流路径。
 
 某种底层传输的全局线路候选从空变为可用时，将等待中的链式落地加入探测队列，尽快恢复可用性。队列未接收的任务由周期扫描重试。
@@ -717,12 +723,12 @@ Resin 项目中所有的数据库都设计为单写，不会有多进程写入�
     * 加载 `subscriptions`，初始化订阅管理器。此时订阅均为空，无关联节点。
 
 3. 加载节点基础数据
-    * 从 `cache.db` 加载 `nodes_static`。
-    * 节点分配非零、进程内唯一的出站版本，默认标记为熔断（`CircuitOpenSince=now`）；出站在订阅归属与缓存状态恢复后构建。
+    * 从 `cache.db` 分批加载 `nodes_static`（每批 1 万行，按 hash 游标翻页），避免百万节点一次性物化查询结果。
+    * 节点分配非零、进程内唯一的出站版本，默认标记为熔断（`CircuitOpenSince=now`）；出站在订阅归属与缓存状态恢复后构建。节点原始配置在内存中压缩存储（见 NodeEntry），读取时透明解压。
     * 将节点注入全局节点池（此时订阅集合为空）。
 
 4. 重建订阅视图与节点持有关系
-    * 从 `cache.db` 加载 `subscription_nodes`。
+    * 从 `cache.db` 分批加载 `subscription_nodes`（按 (subscription_id, node_hash) 复合游标翻页），逐步写入各订阅的视图。
     * 对于每条记录 `(sub_id, node_hash, tags_json)`：
         * 找到对应的 Subscription 对象和 Node 对象。
         * 解析 `tags_json` 为 `[]string`。

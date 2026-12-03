@@ -265,9 +265,10 @@ func newTopologyRuntime(
 	outboundMgr.SetRelayPicker(relaySelector.Pick)
 
 	probeMgr := probe.NewProbeManager(probe.ProbeConfig{
-		EnsureOutbound: outboundMgr.EnsureNodeOutbound,
-		Pool:           pool,
-		Concurrency:    envCfg.ProbeConcurrency,
+		EnsureOutbound:  outboundMgr.EnsureNodeOutbound,
+		ReleaseOutbound: outboundMgr.RemoveNodeOutbound, // func(*node.NodeEntry)
+		Pool:            pool,
+		Concurrency:     envCfg.ProbeConcurrency,
 		ASNLookup: func(ip netip.Addr) node.ASNInfo {
 			res := asnReader.Lookup(ip)
 			return node.ASNInfo{Number: res.Number, Org: res.Org, IsHosting: res.IsHosting}
@@ -344,7 +345,11 @@ func newTopologyRuntime(
 
 	pool.SetOnNodeAdded(func(hash node.Hash) {
 		engine.MarkNodeStatic(hash.Hex())
-		outboundMgr.EnsureNodeOutbound(hash)
+		// Build the outbound lazily in the probe workers instead of here:
+		// a subscription import can add tens of thousands of dead nodes at
+		// once, and building one outbound per node synchronously would create
+		// a large CPU/memory spike. New nodes start circuit-open, so the
+		// probe below is the first consumer and builds what it needs.
 		// No NotifyNodeDirty here — AddNodeFromSub already notifies all platforms.
 		probeMgr.TriggerImmediateEgressProbe(hash)
 		// Media labels are cosmetic: let the periodic media scan schedule them
@@ -391,7 +396,9 @@ func newTopologyRuntime(
 			verifiedUploader.Trigger()
 		},
 		OnSubReenabledNode: func(hash node.Hash) {
-			outboundMgr.EnsureNodeOutbound(hash)
+			// Outbound is rebuilt lazily by the probe workers (see
+			// SetOnNodeAdded): re-enabling a large subscription must not build
+			// every node outbound synchronously.
 			probeMgr.TriggerImmediateEgressProbe(hash)
 			probeMgr.TriggerImmediateLatencyProbe(hash)
 		},
@@ -565,7 +572,7 @@ func newFlushReaders(
 			}
 			return &model.NodeStatic{
 				Hash:        hash,
-				RawOptions:  append(json.RawMessage(nil), entry.RawOptions...),
+				RawOptions:  append(json.RawMessage(nil), entry.RawOptions()...),
 				CreatedAtNs: entry.CreatedAt.UnixNano(),
 			}
 		},
@@ -758,41 +765,68 @@ func (c compositeEmitter) EmitRequestLog(ev proxy.RequestLogEntry) {
 	c.logSvc.EmitRequestLog(ev)
 }
 
+// bootstrapLoadBatchSize bounds how many persisted rows are materialized at
+// once during recovery. A million-row result set would otherwise be held in
+// memory in addition to the node pool itself.
+const bootstrapLoadBatchSize = 10000
+
 func loadBootstrapNodeStatics(
 	engine *state.StateEngine,
 	pool *topology.GlobalNodePool,
 	envCfg *config.EnvConfig,
 ) ([]node.Hash, error) {
-	statics, err := engine.LoadAllNodesStatic()
-	if err != nil {
-		return nil, fmt.Errorf("load nodes_static: %w", err)
-	}
-
-	hashes := make([]node.Hash, 0, len(statics))
+	hashes := make([]node.Hash, 0, 1024)
 	bootstrapNowNs := time.Now().UnixNano()
-	for _, ns := range statics {
-		hash, err := node.ParseHex(ns.Hash)
+	after := ""
+	total := 0
+	for {
+		batch, err := engine.LoadNodesStaticBatch(after, bootstrapLoadBatchSize)
 		if err != nil {
-			log.Printf("[bootstrap] skip node %s: %v", ns.Hash, err)
-			continue
+			return nil, fmt.Errorf("load nodes_static: %w", err)
 		}
-		entry := node.NewNodeEntry(hash, append(json.RawMessage(nil), ns.RawOptions...),
-			time.Unix(0, ns.CreatedAtNs), envCfg.MaxLatencyTableEntries)
-		// Bootstrap default: treat nodes as circuit-open unless a persisted
-		// nodes_dynamic row later overrides this state.
-		entry.CircuitOpenSince.Store(bootstrapNowNs)
-		pool.LoadNodeFromBootstrap(entry)
-		hashes = append(hashes, hash)
+		for _, ns := range batch {
+			after = ns.Hash
+			hash, err := node.ParseHex(ns.Hash)
+			if err != nil {
+				log.Printf("[bootstrap] skip node %s: %v", ns.Hash, err)
+				continue
+			}
+			entry := node.NewNodeEntry(hash, append(json.RawMessage(nil), ns.RawOptions...),
+				time.Unix(0, ns.CreatedAtNs), envCfg.MaxLatencyTableEntries)
+			// Bootstrap default: treat nodes as circuit-open unless a persisted
+			// nodes_dynamic row later overrides this state.
+			entry.CircuitOpenSince.Store(bootstrapNowNs)
+			pool.LoadNodeFromBootstrap(entry)
+			hashes = append(hashes, hash)
+		}
+		total += len(batch)
+		if len(batch) < bootstrapLoadBatchSize {
+			break
+		}
 	}
-	log.Printf("Loaded %d static nodes from cache.db", len(statics))
+	log.Printf("Loaded %d static nodes from cache.db", total)
 	return hashes, nil
 }
 
 func warmupBootstrapOutbounds(
+	pool *topology.GlobalNodePool,
 	hashes []node.Hash,
 	outboundMgr *outbound.OutboundManager,
 ) {
-	if len(hashes) == 0 {
+	// Only warm up nodes that can actually serve traffic right now. The large
+	// circuit-open dead-node pool is rebuilt lazily by the probe workers when
+	// a node is scheduled or recovers; building one outbound for every dead
+	// node at startup is the main restart memory spike.
+	pending := make([]node.Hash, 0, len(hashes))
+	for _, h := range hashes {
+		entry, ok := pool.GetEntry(h)
+		if !ok || entry.IsCircuitOpen() {
+			continue
+		}
+		pending = append(pending, h)
+	}
+	if len(pending) == 0 {
+		log.Printf("Parallel outbound init skipped: no routable nodes")
 		return
 	}
 
@@ -800,8 +834,8 @@ func warmupBootstrapOutbounds(
 	if workers < 1 {
 		workers = 1
 	}
-	hashCh := make(chan node.Hash, len(hashes))
-	for _, h := range hashes {
+	hashCh := make(chan node.Hash, len(pending))
+	for _, h := range pending {
 		hashCh <- h
 	}
 	close(hashCh)
@@ -817,7 +851,8 @@ func warmupBootstrapOutbounds(
 		}()
 	}
 	wg.Wait()
-	log.Printf("Parallel outbound init complete (%d workers)", workers)
+	log.Printf("Parallel outbound init complete (%d nodes, %d workers, %d circuit-open skipped)",
+		len(pending), workers, len(hashes)-len(pending))
 }
 
 func restoreBootstrapSubscriptionBindings(
@@ -825,24 +860,30 @@ func restoreBootstrapSubscriptionBindings(
 	pool *topology.GlobalNodePool,
 	subManager *topology.SubscriptionManager,
 ) error {
-	subNodes, err := engine.LoadAllSubscriptionNodes()
-	if err != nil {
-		return fmt.Errorf("load subscription_nodes: %w", err)
-	}
-
-	// Group by subscription ID for batch processing.
-	subNodeMap := make(map[string][]model.SubscriptionNode)
-	for _, sn := range subNodes {
-		subNodeMap[sn.SubscriptionID] = append(subNodeMap[sn.SubscriptionID], sn)
-	}
-	for subID, nodes := range subNodeMap {
-		sub, ok := subManager.Get(subID)
-		if !ok {
-			log.Printf("[bootstrap] subscription %s not found, skipping %d node bindings", subID, len(nodes))
-			continue
+	managedBySub := make(map[string]*subscription.ManagedNodes)
+	subExists := make(map[string]bool)
+	afterSub, afterHash := "", ""
+	total := 0
+	for {
+		batch, err := engine.LoadSubscriptionNodesBatch(afterSub, afterHash, bootstrapLoadBatchSize)
+		if err != nil {
+			return fmt.Errorf("load subscription_nodes: %w", err)
 		}
-		managed := subscription.NewManagedNodes()
-		for _, sn := range nodes {
+		for _, sn := range batch {
+			afterSub, afterHash = sn.SubscriptionID, sn.NodeHash
+			exists, seen := subExists[sn.SubscriptionID]
+			if !seen {
+				_, exists = subManager.Get(sn.SubscriptionID)
+				subExists[sn.SubscriptionID] = exists
+			}
+			if !exists {
+				continue
+			}
+			managed := managedBySub[sn.SubscriptionID]
+			if managed == nil {
+				managed = subscription.NewManagedNodes()
+				managedBySub[sn.SubscriptionID] = managed
+			}
 			hash, err := node.ParseHex(sn.NodeHash)
 			if err != nil {
 				continue
@@ -854,13 +895,23 @@ func restoreBootstrapSubscriptionBindings(
 			// Restore runtime hold references only for non-evicted rows.
 			if !sn.Evicted {
 				if entry, ok := pool.GetEntry(hash); ok {
-					entry.AddSubscriptionID(subID)
+					entry.AddSubscriptionID(sn.SubscriptionID)
 				}
 			}
+			total++
+		}
+		if len(batch) < bootstrapLoadBatchSize {
+			break
+		}
+	}
+	for subID, managed := range managedBySub {
+		sub, ok := subManager.Get(subID)
+		if !ok {
+			continue
 		}
 		sub.SwapManagedNodes(managed)
 	}
-	log.Printf("Loaded %d subscription-node bindings from cache.db", len(subNodes))
+	log.Printf("Loaded %d subscription-node bindings from cache.db", total)
 	return nil
 }
 
@@ -868,47 +919,55 @@ func restoreBootstrapNodeDynamics(
 	engine *state.StateEngine,
 	pool *topology.GlobalNodePool,
 ) error {
-	dynamics, err := engine.LoadAllNodesDynamic()
-	if err != nil {
-		return fmt.Errorf("load nodes_dynamic: %w", err)
-	}
-
-	for _, nd := range dynamics {
-		hash, err := node.ParseHex(nd.Hash)
+	after := ""
+	total := 0
+	for {
+		batch, err := engine.LoadNodesDynamicBatch(after, bootstrapLoadBatchSize)
 		if err != nil {
-			continue
+			return fmt.Errorf("load nodes_dynamic: %w", err)
 		}
-		entry, ok := pool.GetEntry(hash)
-		if !ok {
-			continue
-		}
-		entry.RestoreRoutingMode(nd.ChainProxy)
-		entry.FailureCount.Store(int32(nd.FailureCount))
-		entry.CircuitOpenSince.Store(nd.CircuitOpenSince)
-		entry.LastLatencyProbeAttempt.Store(nd.LastLatencyProbeAttemptNs)
-		entry.LastAuthorityLatencyProbeAttempt.Store(nd.LastAuthorityLatencyProbeAttemptNs)
-		entry.LastEgressUpdateAttempt.Store(nd.LastEgressUpdateAttemptNs)
-		if nd.EgressIP != "" {
-			if ip, err := netip.ParseAddr(nd.EgressIP); err == nil {
-				entry.SetEgressIP(ip)
+		for _, nd := range batch {
+			after = nd.Hash
+			hash, err := node.ParseHex(nd.Hash)
+			if err != nil {
+				continue
+			}
+			entry, ok := pool.GetEntry(hash)
+			if !ok {
+				continue
+			}
+			entry.RestoreRoutingMode(nd.ChainProxy)
+			entry.FailureCount.Store(int32(nd.FailureCount))
+			entry.CircuitOpenSince.Store(nd.CircuitOpenSince)
+			entry.LastLatencyProbeAttempt.Store(nd.LastLatencyProbeAttemptNs)
+			entry.LastAuthorityLatencyProbeAttempt.Store(nd.LastAuthorityLatencyProbeAttemptNs)
+			entry.LastEgressUpdateAttempt.Store(nd.LastEgressUpdateAttemptNs)
+			if nd.EgressIP != "" {
+				if ip, err := netip.ParseAddr(nd.EgressIP); err == nil {
+					entry.SetEgressIP(ip)
+				}
+			}
+			entry.SetEgressRegion(nd.EgressRegion)
+			entry.LastEgressUpdate.Store(nd.EgressUpdatedAtNs)
+			// Restore the probe-resolved ASN classification; without this the
+			// hosting filter loses all state on every restart until re-probed.
+			// Recompute the hosting flag from the current list instead of trusting
+			// the persisted value: built-in / RESIN_HOSTING_ASN changes must apply
+			// to nodes classified before the change.
+			if nd.ASN != 0 {
+				entry.SetEgressASN(node.ASNInfo{
+					Number:    nd.ASN,
+					Org:       nd.ASNOrg,
+					IsHosting: geoip.IsHostingASN(nd.ASN),
+				})
 			}
 		}
-		entry.SetEgressRegion(nd.EgressRegion)
-		entry.LastEgressUpdate.Store(nd.EgressUpdatedAtNs)
-		// Restore the probe-resolved ASN classification; without this the
-		// hosting filter loses all state on every restart until re-probed.
-		// Recompute the hosting flag from the current list instead of trusting
-		// the persisted value: built-in / RESIN_HOSTING_ASN changes must apply
-		// to nodes classified before the change.
-		if nd.ASN != 0 {
-			entry.SetEgressASN(node.ASNInfo{
-				Number:    nd.ASN,
-				Org:       nd.ASNOrg,
-				IsHosting: geoip.IsHostingASN(nd.ASN),
-			})
+		total += len(batch)
+		if len(batch) < bootstrapLoadBatchSize {
+			break
 		}
 	}
-	log.Printf("Loaded %d node dynamic states from cache.db", len(dynamics))
+	log.Printf("Loaded %d node dynamic states from cache.db", total)
 	return nil
 }
 
@@ -1037,6 +1096,6 @@ func bootstrapNodes(
 	for _, hash := range hashes {
 		pool.ReconcileNodeRole(hash)
 	}
-	warmupBootstrapOutbounds(hashes, outboundMgr)
+	warmupBootstrapOutbounds(pool, hashes, outboundMgr)
 	return nil
 }

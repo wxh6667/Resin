@@ -31,8 +31,13 @@ type Fetcher func(hash node.Hash, url string) (netutil.OutboundHTTPResult, error
 type ProbeConfig struct {
 	// EnsureOutbound runs in the bounded probe workers, outside subscription locks.
 	EnsureOutbound func(node.Hash)
-	Pool           *topology.GlobalNodePool
-	Concurrency    int // number of async probe workers
+	// ReleaseOutbound drops a node's outbound instance. Called after a failed
+	// probe on an already circuit-open node so a large dead-node pool does not
+	// pin one full outbound instance per dead node. The next scheduled probe
+	// rebuilds it via EnsureOutbound. Nil disables the release.
+	ReleaseOutbound func(*node.NodeEntry)
+	Pool            *topology.GlobalNodePool
+	Concurrency     int // number of async probe workers
 	// QueueCapacity is the per-priority async queue capacity.
 	// If <= 0, defaults to max(1024, Concurrency*4).
 	QueueCapacity int
@@ -82,8 +87,9 @@ type ProbeConfig struct {
 // ProbeManager schedules and executes active probes against nodes in the pool.
 // It holds a direct reference to *topology.GlobalNodePool (no interface).
 type ProbeManager struct {
-	ensureOutbound func(node.Hash)
-	pool           *topology.GlobalNodePool
+	ensureOutbound  func(node.Hash)
+	releaseOutbound func(*node.NodeEntry)
+	pool            *topology.GlobalNodePool
 	stopCh         chan struct{}
 	stopOnce       sync.Once
 	wg             sync.WaitGroup
@@ -106,6 +112,9 @@ type ProbeManager struct {
 	asnLookup                       func(netip.Addr) node.ASNInfo
 	onProbeEvent                    func(kind string)
 	authorityProbeIndex             atomic.Uint32
+	egressScanTick                  atomic.Uint64
+	latencyScanTick                 atomic.Uint64
+	logLimiter                      probeLogLimiter
 }
 
 const (
@@ -126,7 +135,24 @@ const (
 	// MaxLatencyTestInterval: the live pool is small, while re-probing tens of
 	// thousands of dead nodes every 30 seconds would be pure load.
 	healthyLatencyProbeInterval = 30 * time.Second
+
+	// maxDeadProbeInterval caps the stretched interval for circuit-open nodes
+	// so every dead node still gets a periodic recovery attempt.
+	maxDeadProbeInterval = 7 * 24 * time.Hour
+
+	// probeScanShardCount splits the circuit-open pool across scan ticks so a
+	// million-node dead pool is evaluated a slice at a time instead of every
+	// tick. Healthy nodes are still scanned every tick to keep the 30-second
+	// routing tier fresh.
+	probeScanShardCount = 8
 )
+
+// deadScanShard maps a node hash to a scan shard. Circuit-open nodes are only
+// examined when their shard matches the current tick; their probe intervals
+// are at least an hour, so an 8-tick (≈2 minute) granularity is immaterial.
+func deadScanShard(h node.Hash) uint64 {
+	return uint64(h[0])
+}
 
 // defaultAuthorityProbeURLs maps the built-in authority domains to a target
 // that reliably returns 2xx. Custom authorities fall back to their root URL.
@@ -351,6 +377,7 @@ func NewProbeManager(cfg ProbeConfig) *ProbeManager {
 
 	return &ProbeManager{
 		ensureOutbound:                  cfg.EnsureOutbound,
+		releaseOutbound:                 cfg.ReleaseOutbound,
 		pool:                            cfg.Pool,
 		stopCh:                          make(chan struct{}),
 		fetcher:                         cfg.Fetcher,
@@ -370,6 +397,7 @@ func NewProbeManager(cfg ProbeConfig) *ProbeManager {
 		mediaFetcher:                    cfg.MediaFetcher,
 		onProbeEvent:                    cfg.OnProbeEvent,
 		asnLookup:                       cfg.ASNLookup,
+		logLimiter:                      newProbeLogLimiter(20, time.Minute),
 	}
 }
 
@@ -602,6 +630,7 @@ func (m *ProbeManager) ProbeLatencySync(hash node.Hash) (*LatencyProbeResult, er
 // scanEgress iterates all pool nodes and probes those due for egress check.
 func (m *ProbeManager) scanEgress() {
 	now := time.Now()
+	tick := m.egressScanTick.Add(1) - 1
 	baseInterval := 24 * time.Hour // default MaxEgressTestInterval
 	if m.maxEgressTestInterval != nil {
 		baseInterval = m.maxEgressTestInterval()
@@ -621,12 +650,22 @@ func (m *ProbeManager) scanEgress() {
 			return true // disabled node -> skip periodic probe
 		}
 
+		// Circuit-open nodes are evaluated in hash shards. Their intervals are
+		// at least an hour, so waiting a few extra ticks is immaterial, while
+		// this keeps the per-tick work bounded on a million-node dead pool.
+		if entry.IsCircuitOpen() && deadScanShard(h)%probeScanShardCount != tick%probeScanShardCount {
+			return true
+		}
+
 		if entry.Outbound.Load() == nil && m.ensureOutbound == nil {
 			return true // skip nil outbound
 		}
 
 		// Check if due: lastAttempt + interval - lookahead <= now.
 		interval := effectiveEgressInterval(baseInterval, entry, now)
+		if entry.IsCircuitOpen() {
+			interval = deadNodeBackoff(interval, entry.CircuitOpenSince.Load(), now)
+		}
 		lastCheck := entry.LastEgressUpdateAttempt.Load()
 		if lastCheck > 0 {
 			nextDue := time.Unix(0, lastCheck).Add(interval).Add(-lookahead)
@@ -666,9 +705,109 @@ func effectiveEgressInterval(base time.Duration, entry *node.NodeEntry, now time
 	return base
 }
 
+// deadNodeBackoff stretches the periodic probe interval of circuit-open nodes
+// with the time they have stayed dead. A pool dominated by long-dead free
+// nodes must not monopolize the fixed probe workers, the journal and the
+// cache flush path. Immediate high-priority probes (API actions, new nodes,
+// relay recovery) bypass this backoff entirely, so recovery latency for a
+// node that comes back to life is unaffected.
+func deadNodeBackoff(base time.Duration, openSinceNano int64, now time.Time) time.Duration {
+	if openSinceNano <= 0 {
+		return base
+	}
+	open := now.Sub(time.Unix(0, openSinceNano))
+	var factor time.Duration
+	switch {
+	case open >= 7*24*time.Hour:
+		// Effectively a blacklist: a node dead for a week gets one recovery
+		// attempt per week instead of continuously consuming probe workers.
+		factor = 168
+	case open >= 72*time.Hour:
+		factor = 24
+	case open >= 24*time.Hour:
+		factor = 8
+	case open >= 6*time.Hour:
+		factor = 4
+	case open >= time.Hour:
+		factor = 2
+	}
+	if factor <= 1 {
+		return base
+	}
+	backoff := base * factor
+	if backoff > maxDeadProbeInterval {
+		backoff = maxDeadProbeInterval
+	}
+	if backoff < base {
+		return base
+	}
+	return backoff
+}
+
+// maybeReleaseDeadOutbound drops the outbound of a node that was already
+// circuit-open before this failed probe. Long-dead nodes would otherwise pin
+// one full outbound instance each; with a 100k-scale dead free-node pool that
+// is the dominant memory cost. The next scheduled probe rebuilds the outbound
+// through EnsureOutbound, so recovery is unaffected and the rebuild frequency
+// is bounded by the (backed-off) probe cadence.
+func (m *ProbeManager) maybeReleaseDeadOutbound(entry *node.NodeEntry) {
+	if m.releaseOutbound == nil || !entry.IsCircuitOpen() {
+		return
+	}
+	if entry.Outbound.Load() == nil {
+		return
+	}
+	m.releaseOutbound(entry)
+}
+
+// probeLogLimiter keeps the journal readable when a large dead-node pool
+// fails its first scheduled probes. It allows a bounded number of detailed
+// lines per window and folds the rest into one periodic summary line; state
+// transitions and metrics remain recorded regardless of logging.
+type probeLogLimiter struct {
+	mu          sync.Mutex
+	limit       int
+	window      time.Duration
+	windowStart time.Time
+	used        int
+	suppressed  int
+}
+
+func newProbeLogLimiter(limit int, window time.Duration) probeLogLimiter {
+	return probeLogLimiter{limit: limit, window: window}
+}
+
+// printf logs the line unless the current window is exhausted, in which case
+// the line is counted and reported by the next window's summary.
+func (l *probeLogLimiter) printf(format string, args ...any) {
+	if l.limit <= 0 {
+		log.Printf(format, args...)
+		return
+	}
+	l.mu.Lock()
+	now := time.Now()
+	if l.windowStart.IsZero() || now.Sub(l.windowStart) >= l.window {
+		if l.suppressed > 0 {
+			log.Printf("[probe] %d additional probe failure log lines suppressed in the last %s", l.suppressed, l.window)
+			l.suppressed = 0
+		}
+		l.windowStart = now
+		l.used = 0
+	}
+	if l.used >= l.limit {
+		l.suppressed++
+		l.mu.Unlock()
+		return
+	}
+	l.used++
+	l.mu.Unlock()
+	log.Printf(format, args...)
+}
+
 // scanLatency iterates all pool nodes and probes those due for latency check.
 func (m *ProbeManager) scanLatency() {
 	now := time.Now()
+	tick := m.latencyScanTick.Add(1) - 1
 	maxLatencyInterval := 1 * time.Hour // default
 	if m.maxLatencyTestInterval != nil {
 		maxLatencyInterval = m.maxLatencyTestInterval()
@@ -692,6 +831,11 @@ func (m *ProbeManager) scanLatency() {
 			return true // disabled node -> skip periodic probe
 		}
 
+		// Healthy nodes are scanned every tick; the dead pool is sharded.
+		if entry.IsCircuitOpen() && deadScanShard(h)%probeScanShardCount != tick%probeScanShardCount {
+			return true
+		}
+
 		if entry.Outbound.Load() == nil && m.ensureOutbound == nil {
 			return true // skip nil outbound
 		}
@@ -703,13 +847,21 @@ func (m *ProbeManager) scanLatency() {
 			priority = probePriorityHigh
 		}
 		regularInterval := maxLatencyInterval
-		if !entry.IsCircuitOpen() && healthyLatencyProbeInterval < regularInterval {
-			regularInterval = healthyLatencyProbeInterval
+		authorityInterval := maxAuthorityInterval
+		if !entry.IsCircuitOpen() {
+			if healthyLatencyProbeInterval < regularInterval {
+				regularInterval = healthyLatencyProbeInterval
+			}
+		} else {
+			// Long-dead nodes back off so they cannot starve the worker pool.
+			openSince := entry.CircuitOpenSince.Load()
+			regularInterval = deadNodeBackoff(regularInterval, openSince, now)
+			authorityInterval = deadNodeBackoff(authorityInterval, openSince, now)
 		}
 		if m.isRegularLatencyProbeDue(entry, now, regularInterval, lookahead) {
 			m.enqueueProbe(h, probeTaskKindLatency, priority)
 		}
-		if m.isAuthorityLatencyProbeDue(entry, now, maxAuthorityInterval, authorities, lookahead) {
+		if m.isAuthorityLatencyProbeDue(entry, now, authorityInterval, authorities, lookahead) {
 			m.enqueueProbe(h, probeTaskKindAuthority, priority)
 		}
 
@@ -1029,6 +1181,9 @@ func (m *ProbeManager) probeEgress(hash node.Hash, entry *node.NodeEntry) {
 	firstOpenFailure := wasOpen && entry.FailureCount.Load() == 0
 	_, stage, err := m.performEgressProbe(hash)
 	if err != nil {
+		// The node was dead before this attempt and stayed dead: drop its
+		// outbound so a long-dead pool does not pin one instance per node.
+		m.maybeReleaseDeadOutbound(entry)
 		// Circuit-open nodes are already known bad; logging every scheduled
 		// retry floods the journal without adding new information. State
 		// transitions and metrics still expose real failures.
@@ -1036,10 +1191,10 @@ func (m *ProbeManager) probeEgress(hash node.Hash, entry *node.NodeEntry) {
 			return
 		}
 		if stage == egressProbeParseError {
-			log.Printf("[probe] parse egress IP for %s: %v", hash.Hex(), err)
+			m.logLimiter.printf("[probe] parse egress IP for %s: %v", hash.Hex(), err)
 			return
 		}
-		log.Printf("[probe] egress probe failed for %s: %v", hash.Hex(), err)
+		m.logLimiter.printf("[probe] egress probe failed for %s: %v", hash.Hex(), err)
 		return
 	}
 	if wasOpen {
@@ -1066,8 +1221,9 @@ func (m *ProbeManager) probeLatency(hash node.Hash, entry *node.NodeEntry, testU
 	wasOpen := entry.IsCircuitOpen()
 	firstOpenFailure := wasOpen && entry.FailureCount.Load() == 0
 	if _, err := m.performLatencyProbe(hash, testURLs); err != nil {
+		m.maybeReleaseDeadOutbound(entry)
 		if !wasOpen || firstOpenFailure {
-			log.Printf("[probe] latency probe failed for %s: %v", hash.Hex(), err)
+			m.logLimiter.printf("[probe] latency probe failed for %s: %v", hash.Hex(), err)
 		}
 		return
 	}
@@ -1087,8 +1243,11 @@ func (m *ProbeManager) probeAuthority(hash node.Hash, entry *node.NodeEntry) {
 	}
 	wasOpen := entry.IsCircuitOpen()
 	firstOpenFailure := wasOpen && entry.FailureCount.Load() == 0
-	if err := m.performAuthorityProbe(hash); err != nil && (!wasOpen || firstOpenFailure) {
-		log.Printf("[probe] authority probe failed for %s: %v", hash.Hex(), err)
+	if err := m.performAuthorityProbe(hash); err != nil {
+		m.maybeReleaseDeadOutbound(entry)
+		if !wasOpen || firstOpenFailure {
+			m.logLimiter.printf("[probe] authority probe failed for %s: %v", hash.Hex(), err)
+		}
 	}
 }
 

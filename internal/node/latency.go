@@ -38,19 +38,21 @@ type latencyEntry struct {
 type LatencyTable struct {
 	mu sync.Mutex
 
+	maxRegular  int
 	authorities []latencySlot
 	regular     []latencySlot
 }
 
 // NewLatencyTable creates a new LatencyTable whose regular partition
-// is bounded to maxEntries.
+// is bounded to maxEntries. The regular partition is allocated lazily on the
+// first regular-domain write: most nodes (especially dead ones) never record a
+// sample, and a fixed 16-slot allocation per node costs ~1.3KB each, which is
+// over 1GB at a million-node scale.
 func NewLatencyTable(maxEntries int) *LatencyTable {
 	if maxEntries <= 0 {
 		panic("node: latency table max entries must be positive")
 	}
-	return &LatencyTable{
-		regular: make([]latencySlot, maxEntries),
-	}
+	return &LatencyTable{maxRegular: maxEntries}
 }
 
 // Update records a latency observation for the given domain using TD-EWMA.
@@ -273,6 +275,12 @@ func (t *LatencyTable) upsertRegularLocked(
 	stats DomainLatencyStats,
 	accessNs int64,
 ) (evictedDomain string, evicted bool) {
+	if t.maxRegular <= 0 {
+		return "", false
+	}
+	if t.regular == nil {
+		t.regular = make([]latencySlot, t.maxRegular)
+	}
 	emptyIdx := -1
 	oldestIdx := -1
 	oldestAccessNs := int64(0)

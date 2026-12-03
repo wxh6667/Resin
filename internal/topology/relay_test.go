@@ -60,7 +60,7 @@ func TestNodeChainRoleAggregatesAndFallsBack(t *testing.T) {
 	if e.RoutingRole() != node.RoleOrdinary {
 		t.Fatal("removing chain holder must restore ordinary mode")
 	}
-	if string(e.RawOptions) != raw || pool.Size() != 1 {
+	if string(e.RawOptions()) != raw || pool.Size() != 1 {
 		t.Fatal("roles must preserve the shared node identity")
 	}
 	version := e.RoutingVersion()

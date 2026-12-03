@@ -1,8 +1,10 @@
 package node
 
 import (
+	"bytes"
 	"net/netip"
 	"regexp"
+	"strings"
 	"testing"
 	"time"
 
@@ -401,5 +403,30 @@ func TestNodeEntry_GetRegion_UsesStoredThenGeoIPFallback(t *testing.T) {
 	}
 	if geoLookupCalled {
 		t.Fatal("geo lookup should not be called when stored region exists")
+	}
+}
+
+// TestNodeEntry_RawOptionsCompressionRoundTrip verifies large option blobs are
+// stored compressed and read back unchanged, and small blobs stay inline.
+func TestNodeEntry_RawOptionsCompressionRoundTrip(t *testing.T) {
+	large := []byte(`{"type":"trojan","padding":"` + strings.Repeat("abcdef", 200) + `"}`)
+	e := NewNodeEntry(Hash{}, large, time.Now(), 0)
+	if !e.rawCompressed {
+		t.Fatal("large raw options should be gzip-compressed")
+	}
+	if len(e.rawStore) >= len(large) {
+		t.Fatalf("compressed size %d >= raw size %d", len(e.rawStore), len(large))
+	}
+	if got := e.RawOptions(); !bytes.Equal(got, large) {
+		t.Fatalf("round trip mismatch: got %q", got)
+	}
+
+	small := []byte(`{"type":"ss"}`)
+	es := NewNodeEntry(Hash{}, small, time.Now(), 0)
+	if es.rawCompressed {
+		t.Fatal("small raw options must stay uncompressed")
+	}
+	if got := es.RawOptions(); !bytes.Equal(got, small) {
+		t.Fatalf("small round trip mismatch: got %q", got)
 	}
 }

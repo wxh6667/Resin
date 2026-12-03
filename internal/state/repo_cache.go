@@ -46,6 +46,36 @@ func (r *CacheRepo) BulkDeleteNodesStatic(hashes []string) error {
 	)
 }
 
+// LoadNodesStaticBatch reads up to limit node static records whose hash is
+// greater than afterHash, ordered by hash. Pass an empty afterHash to start
+// from the beginning. Bootstrap uses this to avoid materializing a
+// million-row result set at once.
+func (r *CacheRepo) LoadNodesStaticBatch(afterHash string, limit int) ([]model.NodeStatic, error) {
+	if limit <= 0 {
+		limit = 10000
+	}
+	rows, err := r.db.Query(
+		"SELECT hash, raw_options_json, created_at_ns FROM nodes_static WHERE hash > ? ORDER BY hash LIMIT ?",
+		afterHash, limit,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	result := make([]model.NodeStatic, 0, limit)
+	for rows.Next() {
+		var n model.NodeStatic
+		var rawOptionsJSON string
+		if err := rows.Scan(&n.Hash, &rawOptionsJSON, &n.CreatedAtNs); err != nil {
+			return nil, err
+		}
+		n.RawOptions = json.RawMessage(rawOptionsJSON)
+		result = append(result, n)
+	}
+	return result, rows.Err()
+}
+
 // LoadAllNodesStatic reads all node static records.
 func (r *CacheRepo) LoadAllNodesStatic() ([]model.NodeStatic, error) {
 	rows, err := r.db.Query("SELECT hash, raw_options_json, created_at_ns FROM nodes_static")
@@ -107,6 +137,51 @@ func (r *CacheRepo) BulkDeleteNodesDynamic(hashes []string) error {
 			return err
 		},
 	)
+}
+
+// LoadNodesDynamicBatch reads up to limit node dynamic records whose hash is
+// greater than afterHash, ordered by hash.
+func (r *CacheRepo) LoadNodesDynamicBatch(afterHash string, limit int) ([]model.NodeDynamic, error) {
+	if limit <= 0 {
+		limit = 10000
+	}
+	rows, err := r.db.Query(`
+		SELECT hash, failure_count, circuit_open_since, egress_ip, egress_region, egress_updated_at_ns,
+		       last_latency_probe_attempt_ns, last_authority_latency_probe_attempt_ns, last_egress_update_attempt_ns, chain_proxy,
+		       asn, asn_org, is_hosting
+		FROM nodes_dynamic WHERE hash > ? ORDER BY hash LIMIT ?`, afterHash, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	result := make([]model.NodeDynamic, 0, limit)
+	for rows.Next() {
+		var n model.NodeDynamic
+		var asn int64
+		var isHosting int
+		if err := rows.Scan(
+			&n.Hash,
+			&n.FailureCount,
+			&n.CircuitOpenSince,
+			&n.EgressIP,
+			&n.EgressRegion,
+			&n.EgressUpdatedAtNs,
+			&n.LastLatencyProbeAttemptNs,
+			&n.LastAuthorityLatencyProbeAttemptNs,
+			&n.LastEgressUpdateAttemptNs,
+			&n.ChainProxy,
+			&asn,
+			&n.ASNOrg,
+			&isHosting,
+		); err != nil {
+			return nil, err
+		}
+		n.ASN = uint32(asn)
+		n.IsHosting = isHosting != 0
+		result = append(result, n)
+	}
+	return result, rows.Err()
 }
 
 // LoadAllNodesDynamic reads all node dynamic records.
@@ -274,6 +349,41 @@ func (r *CacheRepo) BulkDeleteSubscriptionNodes(keys []model.SubscriptionNodeKey
 			return err
 		},
 	)
+}
+
+// LoadSubscriptionNodesBatch reads up to limit subscription-node links ordered
+// by (subscription_id, node_hash) after the given cursor. Pass empty cursor
+// values to start from the beginning.
+func (r *CacheRepo) LoadSubscriptionNodesBatch(afterSubID, afterHash string, limit int) ([]model.SubscriptionNode, error) {
+	if limit <= 0 {
+		limit = 10000
+	}
+	rows, err := r.db.Query(`
+		SELECT subscription_id, node_hash, tags_json, evicted
+		FROM subscription_nodes
+		WHERE subscription_id > ? OR (subscription_id = ? AND node_hash > ?)
+		ORDER BY subscription_id, node_hash LIMIT ?`,
+		afterSubID, afterSubID, afterHash, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	result := make([]model.SubscriptionNode, 0, limit)
+	for rows.Next() {
+		var sn model.SubscriptionNode
+		var tagsJSON string
+		if err := rows.Scan(&sn.SubscriptionID, &sn.NodeHash, &tagsJSON, &sn.Evicted); err != nil {
+			return nil, err
+		}
+		tags, err := decodeStringSliceJSON(tagsJSON)
+		if err != nil {
+			return nil, fmt.Errorf("decode subscription node tags_json: %w", err)
+		}
+		sn.Tags = tags
+		result = append(result, sn)
+	}
+	return result, rows.Err()
 }
 
 // LoadAllSubscriptionNodes reads all subscription-node links.

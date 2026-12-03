@@ -1518,3 +1518,210 @@ func TestProbeTaskQueue_LowPriorityMakesProgress(t *testing.T) {
 		}
 	}
 }
+
+// TestProbeLatency_DeadNodeFailureReleasesOutbound verifies that a failed
+// probe on an already circuit-open node drops its outbound instance, so a
+// large dead-node pool does not pin one outbound per dead node.
+func TestProbeLatency_DeadNodeFailureReleasesOutbound(t *testing.T) {
+	pool := topology.NewGlobalNodePool(topology.PoolConfig{
+		MaxLatencyTableEntries: 16,
+		MaxConsecutiveFailures: func() int { return 3 },
+	})
+	hash := node.HashFromRawOptions([]byte(`{"type":"latency-dead-release"}`))
+	pool.AddNodeFromSub(hash, []byte(`{"type":"latency-dead-release"}`), "sub1")
+	entry, ok := pool.GetEntry(hash)
+	if !ok {
+		t.Fatal("entry not found")
+	}
+	storeOutbound(entry)
+	for range 3 {
+		pool.RecordResult(hash, false)
+	}
+	if !entry.IsCircuitOpen() {
+		t.Fatal("expected circuit open before probe")
+	}
+
+	var released atomic.Int32
+	mgr := NewProbeManager(ProbeConfig{
+		Pool: pool,
+		ReleaseOutbound: func(e *node.NodeEntry) {
+			released.Add(1)
+			e.Outbound.Store(nil) // mimic RemoveNodeOutbound
+		},
+		Fetcher: func(_ node.Hash, _ string) (netutil.OutboundHTTPResult, error) {
+			return netutil.OutboundHTTPResult{}, errors.New("still blocked")
+		},
+		LatencyTestURL: func() string { return "https://www.gstatic.com/generate_204" },
+	})
+
+	mgr.probeLatency(hash, entry, mgr.currentLatencyTestURLs())
+
+	if got := released.Load(); got != 1 {
+		t.Fatalf("dead node outbound should be released once, got %d", got)
+	}
+	if entry.Outbound.Load() != nil {
+		t.Fatal("outbound should be nil after release")
+	}
+}
+
+// TestProbeLatency_HealthyFailureKeepsOutbound verifies that a failure on a
+// node that is still not circuit-open keeps its outbound for the retry cycle.
+func TestProbeLatency_HealthyFailureKeepsOutbound(t *testing.T) {
+	pool := topology.NewGlobalNodePool(topology.PoolConfig{
+		MaxLatencyTableEntries: 16,
+		MaxConsecutiveFailures: func() int { return 3 },
+	})
+	hash := node.HashFromRawOptions([]byte(`{"type":"latency-healthy-retain"}`))
+	pool.AddNodeFromSub(hash, []byte(`{"type":"latency-healthy-retain"}`), "sub1")
+	entry, ok := pool.GetEntry(hash)
+	if !ok {
+		t.Fatal("entry not found")
+	}
+	storeOutbound(entry)
+	entry.CircuitOpenSince.Store(0) // not circuit-open
+
+	var released atomic.Int32
+	mgr := NewProbeManager(ProbeConfig{
+		Pool: pool,
+		ReleaseOutbound: func(*node.NodeEntry) { released.Add(1) },
+		Fetcher: func(_ node.Hash, _ string) (netutil.OutboundHTTPResult, error) {
+			return netutil.OutboundHTTPResult{}, errors.New("temporary failure")
+		},
+		LatencyTestURL: func() string { return "https://www.gstatic.com/generate_204" },
+	})
+
+	mgr.probeLatency(hash, entry, mgr.currentLatencyTestURLs())
+
+	if got := released.Load(); got != 0 {
+		t.Fatalf("healthy node outbound must not be released, got %d releases", got)
+	}
+	if entry.Outbound.Load() == nil {
+		t.Fatal("outbound should be retained")
+	}
+}
+
+// TestProbeEgress_DeadNodeFailureReleasesOutbound verifies the egress path
+// applies the same release policy as latency probes.
+func TestProbeEgress_DeadNodeFailureReleasesOutbound(t *testing.T) {
+	pool := topology.NewGlobalNodePool(topology.PoolConfig{
+		MaxLatencyTableEntries: 16,
+		MaxConsecutiveFailures: func() int { return 3 },
+	})
+	hash := node.HashFromRawOptions([]byte(`{"type":"egress-dead-release"}`))
+	pool.AddNodeFromSub(hash, []byte(`{"type":"egress-dead-release"}`), "sub1")
+	entry, ok := pool.GetEntry(hash)
+	if !ok {
+		t.Fatal("entry not found")
+	}
+	storeOutbound(entry)
+	entry.CircuitOpenSince.Store(time.Now().Add(-time.Hour).UnixNano())
+	entry.FailureCount.Store(0)
+
+	var released atomic.Int32
+	mgr := NewProbeManager(ProbeConfig{
+		Pool: pool,
+		ReleaseOutbound: func(*node.NodeEntry) { released.Add(1) },
+		Fetcher: func(_ node.Hash, _ string) (netutil.OutboundHTTPResult, error) {
+			return netutil.OutboundHTTPResult{}, errors.New("still blocked")
+		},
+	})
+
+	mgr.probeEgress(hash, entry)
+
+	if got := released.Load(); got != 1 {
+		t.Fatalf("dead node outbound should be released once on egress failure, got %d", got)
+	}
+}
+
+// TestDeadNodeBackoff verifies the probe interval tiers for circuit-open nodes
+// and that the result is capped.
+func TestDeadNodeBackoff(t *testing.T) {
+	now := time.Now()
+	base := time.Hour
+	cases := []struct {
+		open time.Duration
+		want time.Duration
+	}{
+		{0, base},
+		{30 * time.Minute, base},
+		{2 * time.Hour, 2 * base},
+		{7 * time.Hour, 4 * base},
+		{25 * time.Hour, 8 * base},
+		{73 * time.Hour, 24 * base},
+		{8 * 24 * time.Hour, 168 * base}, // blacklist tier
+	}
+	for _, c := range cases {
+		got := deadNodeBackoff(base, now.Add(-c.open).UnixNano(), now)
+		if got != c.want {
+			t.Fatalf("open=%s: got %s, want %s", c.open, got, c.want)
+		}
+	}
+	if got := deadNodeBackoff(base, 0, now); got != base {
+		t.Fatalf("openSince=0: got %s, want base %s", got, base)
+	}
+	if got := deadNodeBackoff(3*time.Hour, now.Add(-30*24*time.Hour).UnixNano(), now); got != maxDeadProbeInterval {
+		t.Fatalf("cap: got %s, want %s", got, maxDeadProbeInterval)
+	}
+}
+
+// TestScanLatency_DeadNodeBackoffDelaysProbe verifies scanLatency applies the
+// dead-node backoff instead of the regular interval.
+func TestScanLatency_DeadNodeBackoffDelaysProbe(t *testing.T) {
+	pool := topology.NewGlobalNodePool(topology.PoolConfig{
+		MaxLatencyTableEntries: 16,
+		MaxConsecutiveFailures: func() int { return 3 },
+	})
+	hash := node.HashFromRawOptions([]byte(`{"type":"scan-latency-backoff"}`))
+	pool.AddNodeFromSub(hash, []byte(`{"type":"scan-latency-backoff"}`), "sub1")
+	entry, ok := pool.GetEntry(hash)
+	if !ok {
+		t.Fatal("entry not found")
+	}
+	storeOutbound(entry)
+	// Dead for 73h: backed-off interval is the 24h cap for both tasks.
+	now := time.Now()
+	entry.CircuitOpenSince.Store(now.Add(-73 * time.Hour).UnixNano())
+	entry.LastLatencyProbeAttempt.Store(now.Add(-2 * time.Hour).UnixNano())
+	entry.LastAuthorityLatencyProbeAttempt.Store(now.Add(-2 * time.Hour).UnixNano())
+
+	mgr := NewProbeManager(ProbeConfig{
+		Pool:               pool,
+		Fetcher:            func(_ node.Hash, _ string) (netutil.OutboundHTTPResult, error) { return netutil.OutboundHTTPResult{}, nil },
+		LatencyAuthorities: func() []string { return []string{"gstatic.com"} },
+	})
+
+	// Align the scan tick with the node's shard so the dead-node sharding does
+	// not mask the backoff behaviour under test.
+	shard := deadScanShard(hash)
+	mgr.latencyScanTick.Store(shard)
+	mgr.scanLatency()
+	if _, ok := mgr.taskStates.Load(probeTaskKey{hash: hash, kind: probeTaskKindLatency}); ok {
+		t.Fatal("backed-off dead node should not be queued for latency probe")
+	}
+	if _, ok := mgr.taskStates.Load(probeTaskKey{hash: hash, kind: probeTaskKindAuthority}); ok {
+		t.Fatal("backed-off dead node should not be queued for authority probe")
+	}
+
+	// Once the backed-off interval has elapsed, the node is eligible again.
+	entry.LastLatencyProbeAttempt.Store(now.Add(-25 * time.Hour).UnixNano())
+	entry.LastAuthorityLatencyProbeAttempt.Store(now.Add(-25 * time.Hour).UnixNano())
+	mgr.latencyScanTick.Store(shard)
+	mgr.scanLatency()
+	if _, ok := mgr.taskStates.Load(probeTaskKey{hash: hash, kind: probeTaskKindLatency}); !ok {
+		t.Fatal("dead node should be queued once backoff expires")
+	}
+}
+
+// TestProbeLogLimiter_SuppressesAfterLimit verifies the bounded log window.
+func TestProbeLogLimiter_SuppressesAfterLimit(t *testing.T) {
+	l := newProbeLogLimiter(2, time.Minute)
+	l.printf("line %d", 1)
+	l.printf("line %d", 2)
+	l.printf("line %d", 3)
+	l.mu.Lock()
+	used, suppressed := l.used, l.suppressed
+	l.mu.Unlock()
+	if used != 2 || suppressed != 1 {
+		t.Fatalf("used=%d suppressed=%d, want 2/1", used, suppressed)
+	}
+}

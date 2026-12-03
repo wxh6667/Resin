@@ -228,7 +228,7 @@ func (u *Uploader) BuildBatch(now time.Time) ([]byte, Stats, error) {
 			return true
 		}
 
-		uri, ok := subscription.ShareURI(entry.RawOptions)
+		uri, ok := subscription.ShareURI(json.RawMessage(entry.RawOptions()))
 		if !ok {
 			stats.Unsupported++
 			return true

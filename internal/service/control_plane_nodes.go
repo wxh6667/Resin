@@ -1,6 +1,8 @@
 package service
 
 import (
+	"cmp"
+	"slices"
 	"strings"
 	"time"
 
@@ -28,17 +30,167 @@ type NodeFilters struct {
 
 // ListNodes returns nodes from the pool with optional filters.
 func (s *ControlPlaneService) ListNodes(filters NodeFilters) ([]NodeSummary, error) {
-	var subLookup node.SubLookupFunc
-	if s != nil && s.Pool != nil {
-		subLookup = s.Pool.MakeSubLookup()
+	subLookup := s.subLookup()
+	var result []NodeSummary
+	if err := s.rangeNodeCandidates(filters, func(h node.Hash, entry *node.NodeEntry) {
+		if !s.nodeEntryMatchesFilters(entry, filters, subLookup) {
+			return
+		}
+		result = append(result, s.nodeEntryToSummary(h, entry))
+	}); err != nil {
+		return nil, err
+	}
+	if result == nil {
+		result = []NodeSummary{}
+	}
+	return result, nil
+}
+
+// NodeListPage is a page of node summaries plus the aggregate counts that the
+// list API exposes for the whole filtered set.
+type NodeListPage struct {
+	Items                  []NodeSummary
+	Total                  int
+	UniqueEgressIPs        int
+	UniqueHealthyEgressIPs int
+}
+
+// ListNodePage applies filtering, sorting and pagination without materializing
+// the full node list. Only the requested page is converted to NodeSummary, so
+// a 100k-node pool no longer costs a full summary build, sort and JSON
+// serialization for every UI refresh. Aggregate counts still scan the whole
+// filtered set, but only read atomic fields.
+func (s *ControlPlaneService) ListNodePage(
+	filters NodeFilters,
+	sortBy, sortOrder string,
+	offset, limit int,
+) (NodeListPage, error) {
+	subLookup := s.subLookup()
+	entries := make([]nodeListSortEntry, 0, 256)
+	allEgress := make(map[string]struct{})
+	healthyEgress := make(map[string]struct{})
+
+	rangeErr := s.rangeNodeCandidates(filters, func(h node.Hash, entry *node.NodeEntry) {
+		if !s.nodeEntryMatchesFilters(entry, filters, subLookup) {
+			return
+		}
+		if ip := entry.GetEgressIP(); ip.IsValid() {
+			key := ip.String()
+			allEgress[key] = struct{}{}
+			enabled := true
+			if s.Pool != nil {
+				enabled = !s.Pool.IsNodeDisabled(h)
+			}
+			if enabled && entry.HasOutbound() && !entry.IsCircuitOpen() {
+				healthyEgress[key] = struct{}{}
+			}
+		}
+		entries = append(entries, s.nodeListSortEntryFor(h, entry, sortBy))
+	})
+	if rangeErr != nil {
+		return NodeListPage{}, rangeErr
 	}
 
+	page := NodeListPage{
+		Total:                  len(entries),
+		UniqueEgressIPs:        len(allEgress),
+		UniqueHealthyEgressIPs: len(healthyEgress),
+		Items:                  []NodeSummary{},
+	}
+
+	slices.SortStableFunc(entries, func(a, b nodeListSortEntry) int {
+		order := compareNodeListSortEntries(sortBy, a, b)
+		if sortOrder == "desc" {
+			return -order
+		}
+		return order
+	})
+
+	if offset >= len(entries) || limit <= 0 {
+		return page, nil
+	}
+	end := offset + limit
+	if end > len(entries) {
+		end = len(entries)
+	}
+	page.Items = make([]NodeSummary, 0, end-offset)
+	for _, e := range entries[offset:end] {
+		page.Items = append(page.Items, s.nodeEntryToSummary(e.hash, e.entry))
+	}
+	return page, nil
+}
+
+// nodeListSortEntry keeps only the fields needed to sort a node, so the full
+// filtered set can be ordered without building full NodeSummary values.
+type nodeListSortEntry struct {
+	hash         node.Hash
+	hashHex      string
+	entry        *node.NodeEntry
+	tagKey       string
+	createdAt    time.Time
+	failureCount int
+	region       string
+}
+
+func (s *ControlPlaneService) nodeListSortEntryFor(h node.Hash, entry *node.NodeEntry, sortBy string) nodeListSortEntry {
+	e := nodeListSortEntry{hash: h, hashHex: h.Hex(), entry: entry}
+	switch sortBy {
+	case "created_at":
+		e.createdAt = entry.CreatedAt
+	case "failure_count":
+		e.failureCount = int(entry.FailureCount.Load())
+	case "region":
+		if ip := entry.GetEgressIP(); ip.IsValid() {
+			e.region = entry.GetRegion(nil)
+			if s.GeoIP != nil {
+				e.region = entry.GetRegion(s.GeoIP.Lookup)
+			}
+		}
+	default: // tag
+		if s.Pool != nil {
+			e.tagKey = s.Pool.ResolveNodeDisplayTag(h)
+		}
+	}
+	return e
+}
+
+func compareNodeListSortEntries(sortBy string, a, b nodeListSortEntry) int {
+	var order int
+	switch sortBy {
+	case "created_at":
+		order = a.createdAt.Compare(b.createdAt)
+	case "failure_count":
+		order = cmp.Compare(a.failureCount, b.failureCount)
+	case "region":
+		order = strings.Compare(a.region, b.region)
+	default:
+		order = strings.Compare(a.tagKey, b.tagKey)
+	}
+	if order != 0 {
+		return order
+	}
+	return strings.Compare(a.hashHex, b.hashHex)
+}
+
+func (s *ControlPlaneService) subLookup() node.SubLookupFunc {
+	if s == nil || s.Pool == nil {
+		return nil
+	}
+	return s.Pool.MakeSubLookup()
+}
+
+// rangeNodeCandidates iterates the candidate set implied by the filters:
+// a platform view, a subscription view, their intersection, or the whole pool.
+func (s *ControlPlaneService) rangeNodeCandidates(
+	filters NodeFilters,
+	fn func(node.Hash, *node.NodeEntry),
+) error {
 	// If platform_id filter, get the platform view.
 	var platformView map[node.Hash]struct{}
 	if filters.PlatformID != nil {
 		plat, ok := s.Pool.GetPlatform(*filters.PlatformID)
 		if !ok {
-			return nil, notFound("platform not found")
+			return notFound("platform not found")
 		}
 		platformView = make(map[node.Hash]struct{}, plat.View().Size())
 		plat.View().Range(func(h node.Hash) bool {
@@ -51,7 +203,7 @@ func (s *ControlPlaneService) ListNodes(filters NodeFilters) ([]NodeSummary, err
 	if filters.SubscriptionID != nil {
 		sub := s.SubMgr.Lookup(*filters.SubscriptionID)
 		if sub == nil {
-			return nil, notFound("subscription not found")
+			return notFound("subscription not found")
 		}
 		subNodes = make(map[node.Hash]struct{})
 		sub.ManagedNodes().RangeNodes(func(h node.Hash, managed subscription.ManagedNode) bool {
@@ -63,20 +215,12 @@ func (s *ControlPlaneService) ListNodes(filters NodeFilters) ([]NodeSummary, err
 		})
 	}
 
-	var result []NodeSummary
-	appendIfMatched := func(h node.Hash, entry *node.NodeEntry) {
-		if !s.nodeEntryMatchesFilters(entry, filters, subLookup) {
-			return
-		}
-		result = append(result, s.nodeEntryToSummary(h, entry))
-	}
-
-	appendIfMatchedHash := func(h node.Hash) {
+	visitHash := func(h node.Hash) {
 		entry, ok := s.Pool.GetEntry(h)
 		if !ok {
 			return
 		}
-		appendIfMatched(h, entry)
+		fn(h, entry)
 	}
 
 	switch {
@@ -87,35 +231,31 @@ func (s *ControlPlaneService) ListNodes(filters NodeFilters) ([]NodeSummary, err
 				if _, ok := subNodes[h]; !ok {
 					continue
 				}
-				appendIfMatchedHash(h)
+				visitHash(h)
 			}
 		} else {
 			for h := range subNodes {
 				if _, ok := platformView[h]; !ok {
 					continue
 				}
-				appendIfMatchedHash(h)
+				visitHash(h)
 			}
 		}
 	case platformView != nil:
 		for h := range platformView {
-			appendIfMatchedHash(h)
+			visitHash(h)
 		}
 	case subNodes != nil:
 		for h := range subNodes {
-			appendIfMatchedHash(h)
+			visitHash(h)
 		}
 	default:
 		s.Pool.Range(func(h node.Hash, entry *node.NodeEntry) bool {
-			appendIfMatched(h, entry)
+			fn(h, entry)
 			return true
 		})
 	}
-
-	if result == nil {
-		result = []NodeSummary{}
-	}
-	return result, nil
+	return nil
 }
 
 func (s *ControlPlaneService) nodeEntryMatchesFilters(
