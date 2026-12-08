@@ -3134,3 +3134,34 @@ func TestParseGeneralSubscriptionStream_MatchesParse(t *testing.T) {
 		})
 	}
 }
+
+func TestUnroutableServer(t *testing.T) {
+	for _, tc := range []struct {
+		server string
+		want   bool
+	}{
+		{"169.254.169.254", true},
+		{"10.0.0.1", true},
+		{"172.16.5.5", true},
+		{"192.168.1.1", true},
+		{"100.64.1.1", true},
+		{"127.0.0.1", true},
+		{"0.0.0.0", true},
+		{"224.0.0.1", true},
+		{"240.0.0.1", true},
+		{"fd00::1", true},
+		{"fe80::1", true},
+		{"2001:db8::1", true},
+		{"example.com", false},
+		{"1.1.1.1", false},
+		{"", false},
+	} {
+		raw, err := json.Marshal(map[string]any{"type": "http", "server": tc.server})
+		if err != nil {
+			t.Fatalf("marshal %q: %v", tc.server, err)
+		}
+		if got := UnroutableServer(raw); got != tc.want {
+			t.Errorf("UnroutableServer(%q) = %v, want %v", tc.server, got, tc.want)
+		}
+	}
+}

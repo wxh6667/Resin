@@ -49,6 +49,11 @@ type Socks5InboundConfig struct {
 	// ConnectDialRetries retries a failed CONNECT dial on another node.
 	// Zero disables retries.
 	ConnectDialRetries int
+	// DialTimeout bounds one upstream connect. Zero falls back to the
+	// transport default (5s).
+	DialTimeout time.Duration
+	// DialLimiter caps in-flight upstream dials. Nil means unlimited.
+	DialLimiter *DialLimiter
 }
 
 // Socks5Inbound implements SOCKS5 CONNECT over a raw TCP connection.
@@ -81,6 +86,8 @@ func NewSocks5Inbound(cfg Socks5InboundConfig) *Socks5Inbound {
 			metricsSink: cfg.MetricsSink,
 			bypass:      NewTargetBypassMatcher(cfg.ProxyBypassRules),
 			dialRetries: cfg.ConnectDialRetries,
+			dialTimeout: cfg.DialTimeout,
+			limiter:     cfg.DialLimiter,
 		},
 		events:         ev,
 		firstByteLimit: cfg.TunnelFirstByteTimeout,

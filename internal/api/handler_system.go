@@ -31,6 +31,10 @@ type systemEnvConfigResponse struct {
 	ProxyTransportMaxIdleConns                      int             `json:"proxy_transport_max_idle_conns"`
 	ProxyTransportMaxIdleConnsPerHost               int             `json:"proxy_transport_max_idle_conns_per_host"`
 	ProxyTransportIdleConnTimeout                   config.Duration `json:"proxy_transport_idle_conn_timeout"`
+	ProxyDialTimeout                                config.Duration `json:"proxy_dial_timeout"`
+	ProxyTLSHandshakeTimeout                        config.Duration `json:"proxy_tls_handshake_timeout"`
+	ProxyResponseHeaderTimeout                      config.Duration `json:"proxy_response_header_timeout"`
+	ProxyMaxInflightDials                           int             `json:"proxy_max_inflight_dials"`
 	ProxyBypassRules                                []string        `json:"proxy_bypass_rules"`
 	TunnelFirstByteTimeout                          config.Duration `json:"tunnel_first_byte_timeout"`
 	ConnectDialRetries                              int             `json:"connect_dial_retries"`
@@ -132,6 +136,10 @@ func systemEnvConfigSnapshot(envCfg *config.EnvConfig) *systemEnvConfigResponse 
 		ProxyTransportMaxIdleConns:                      envCfg.ProxyTransportMaxIdleConns,
 		ProxyTransportMaxIdleConnsPerHost:               envCfg.ProxyTransportMaxIdleConnsPerHost,
 		ProxyTransportIdleConnTimeout:                   config.Duration(envCfg.ProxyTransportIdleConnTimeout),
+		ProxyDialTimeout:                                config.Duration(envCfg.ProxyDialTimeout),
+		ProxyTLSHandshakeTimeout:                        config.Duration(envCfg.ProxyTLSHandshakeTimeout),
+		ProxyResponseHeaderTimeout:                      config.Duration(envCfg.ProxyResponseHeaderTimeout),
+		ProxyMaxInflightDials:                           envCfg.ProxyMaxInflightDials,
 		ProxyBypassRules:                                append([]string(nil), envCfg.ProxyBypassRules...),
 		TunnelFirstByteTimeout:                          config.Duration(envCfg.TunnelFirstByteTimeout),
 		ConnectDialRetries:                              envCfg.ConnectDialRetries,

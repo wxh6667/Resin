@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net"
+	"net/netip"
 	"net/url"
 	"sort"
 	"strconv"
@@ -210,6 +211,55 @@ func decodeBase64BytesRelaxed(src []byte) ([]byte, bool) {
 		return dst[:n], true
 	}
 	return nil, false
+}
+
+// UnroutableServer reports whether rawOptions carries a literal special-use
+// server address (loopback, private, link-local, CGNAT, multicast, reserved).
+// Such endpoints can never be reached; probing them only burns dial time and
+// leaves half-open sockets for the kernel SYN retry window. Domain servers
+// return false: resolution happens later through the node DNS chain.
+func UnroutableServer(rawOptions json.RawMessage) bool {
+	var header struct {
+		Server string `json:"server"`
+	}
+	if err := json.Unmarshal(rawOptions, &header); err != nil {
+		return false
+	}
+	addr, err := netip.ParseAddr(strings.TrimSpace(header.Server))
+	if err != nil {
+		// Not a literal IP (domain or empty): keep, resolution decides later.
+		return false
+	}
+	return isSpecialUseAddr(addr)
+}
+
+// specialUsePrefixes covers IPv4/IPv6 ranges that netip's predicates do not
+// classify as private, loopback, link-local, unspecified, or multicast.
+var specialUsePrefixes = []netip.Prefix{
+	netip.MustParsePrefix("0.0.0.0/8"),
+	netip.MustParsePrefix("100.64.0.0/10"),
+	netip.MustParsePrefix("192.0.0.0/24"),
+	netip.MustParsePrefix("198.18.0.0/15"),
+	netip.MustParsePrefix("240.0.0.0/4"),
+	netip.MustParsePrefix("2001:db8::/32"),
+}
+
+func isSpecialUseAddr(addr netip.Addr) bool {
+	if !addr.IsValid() {
+		return true
+	}
+	addr = addr.Unmap()
+	if addr.IsUnspecified() || addr.IsLoopback() || addr.IsPrivate() ||
+		addr.IsLinkLocalUnicast() || addr.IsLinkLocalMulticast() ||
+		addr.IsInterfaceLocalMulticast() || addr.IsMulticast() {
+		return true
+	}
+	for _, prefix := range specialUsePrefixes {
+		if prefix.Contains(addr) {
+			return true
+		}
+	}
+	return false
 }
 
 func parseSubscriptionContent(data []byte) (parseAttempt, error) {
@@ -2089,6 +2139,54 @@ func parseURILine(rawLine string) ([]ParsedNode, bool) {
 		return []ParsedNode{node}, recognized
 	}
 	return nil, recognized
+}
+
+// looksLikeURILines reports whether the content is a plain-text URI/proxy line
+// list rather than JSON, YAML or Surge config. Only the leading non-empty,
+// non-comment lines are inspected.
+func looksLikeURILines(data []byte) bool {
+	checked := 0
+	for _, rawLine := range bytes.SplitN(data, []byte("\n"), 8) {
+		line := bytes.TrimSpace(rawLine)
+		if len(line) == 0 || line[0] == '#' {
+			continue
+		}
+		checked++
+		if isURILine(line) {
+			return true
+		}
+		if checked >= 3 {
+			return false
+		}
+	}
+	return false
+}
+
+func isURILine(line []byte) bool {
+	lower := strings.ToLower(string(line))
+	switch {
+	case strings.HasPrefix(lower, "vmess://"),
+		strings.HasPrefix(lower, "vmess1://"),
+		strings.HasPrefix(lower, "vless://"),
+		strings.HasPrefix(lower, "trojan://"),
+		strings.HasPrefix(lower, "ss://"),
+		strings.HasPrefix(lower, "hysteria2://"),
+		strings.HasPrefix(lower, "hy2://"),
+		strings.HasPrefix(lower, "ssd://"),
+		strings.HasPrefix(lower, "socks://"),
+		strings.HasPrefix(lower, "tg://"),
+		strings.HasPrefix(lower, "netch://"),
+		strings.HasPrefix(lower, "http://"),
+		strings.HasPrefix(lower, "https://"),
+		strings.HasPrefix(lower, "socks5://"),
+		strings.HasPrefix(lower, "socks5h://"):
+		return true
+	}
+	if strings.Contains(lower, "://") {
+		return false
+	}
+	_, ok := parsePlainHTTPProxyLine(lower)
+	return ok
 }
 
 // streamURILines parses a URI-line list directly from decoded bytes. Lines are

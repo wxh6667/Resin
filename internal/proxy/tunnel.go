@@ -24,6 +24,31 @@ type tunnelDeps struct {
 	metricsSink MetricsEventSink
 	bypass      *TargetBypassMatcher
 	dialRetries int
+	// dialTimeout bounds one upstream connect. Zero falls back to the
+	// transport default so a zero-value tunnelDeps in tests stays bounded.
+	dialTimeout time.Duration
+	// limiter caps in-flight dials. Nil means unlimited.
+	limiter *DialLimiter
+}
+
+func (d tunnelDeps) effectiveDialTimeout() time.Duration {
+	if d.dialTimeout > 0 {
+		return d.dialTimeout
+	}
+	return defaultTransportDialTimeout
+}
+
+// dialBounded takes a limiter slot, applies the dial deadline, and releases the
+// slot on every return path. The slot only covers the connect, not the
+// subsequent tunnel pump.
+func (d tunnelDeps) dialBounded(ctx context.Context, dial func(context.Context) (net.Conn, error)) (net.Conn, error) {
+	if !d.limiter.acquire() {
+		return nil, errDialSaturated
+	}
+	defer d.limiter.release()
+	dialCtx, cancel := context.WithTimeout(ctx, d.effectiveDialTimeout())
+	defer cancel()
+	return dial(dialCtx)
 }
 
 type preparedTunnel struct {
@@ -222,8 +247,13 @@ func prepareConnectTunnel(
 			go recordLatencyForVersion(deps.health, routed.Route.NodeHash, routed.Route.NodeVersion, domain, nil)
 		}
 
-		rawConn, err := routed.Outbound.DialContext(ctx, "tcp", M.ParseSocksaddr(target))
+		rawConn, err := deps.dialBounded(ctx, func(dialCtx context.Context) (net.Conn, error) {
+			return routed.Outbound.DialContext(dialCtx, "tcp", M.ParseSocksaddr(target))
+		})
 		if err != nil {
+			if errors.Is(err, errDialSaturated) {
+				return tunnelPrepareResult{proxyErr: ErrDialSaturated}
+			}
 			proxyErr := classifyConnectError(err)
 			if proxyErr == nil {
 				return tunnelPrepareResult{
@@ -295,8 +325,10 @@ func prepareDialedTunnel(
 }
 
 func prepareDirectConnectTunnel(ctx context.Context, deps tunnelDeps, target string) tunnelPrepareResult {
-	var dialer net.Dialer
-	rawConn, err := dialer.DialContext(ctx, "tcp", target)
+	rawConn, err := deps.dialBounded(ctx, func(dialCtx context.Context) (net.Conn, error) {
+		dialer := &net.Dialer{Timeout: deps.effectiveDialTimeout(), KeepAlive: 30 * time.Second}
+		return dialer.DialContext(dialCtx, "tcp", target)
+	})
 	if err != nil {
 		proxyErr := classifyConnectError(err)
 		if proxyErr == nil {

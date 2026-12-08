@@ -8,6 +8,7 @@ import (
 	"net/url"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/Resinat/Resin/internal/netutil"
 	"github.com/Resinat/Resin/internal/outbound"
@@ -34,6 +35,11 @@ type ReverseProxyConfig struct {
 	OutboundTransport OutboundTransportConfig
 	TransportPool     *OutboundTransportPool
 	ProxyBypassRules  []string
+	// DialTimeout bounds one upstream connect. Zero falls back to the
+	// transport default (5s).
+	DialTimeout time.Duration
+	// DialLimiter caps in-flight upstream dials. Nil means unlimited.
+	DialLimiter *DialLimiter
 }
 
 // ReverseProxy implements an HTTP reverse proxy.
@@ -52,6 +58,8 @@ type ReverseProxy struct {
 	directTransport   *http.Transport
 	directOnce        sync.Once
 	bypass            *TargetBypassMatcher
+	dialTimeout       time.Duration
+	dialLimiter       *DialLimiter
 }
 
 // NewReverseProxy creates a new reverse proxy handler.
@@ -63,7 +71,7 @@ func NewReverseProxy(cfg ReverseProxyConfig) *ReverseProxy {
 	transportCfg := normalizeOutboundTransportConfig(cfg.OutboundTransport)
 	transportPool := cfg.TransportPool
 	if transportPool == nil {
-		transportPool = NewOutboundTransportPool(transportCfg)
+		transportPool = NewOutboundTransportPoolWithLimiter(transportCfg, cfg.DialLimiter)
 	}
 	return &ReverseProxy{
 		token:           cfg.ProxyToken,
@@ -77,13 +85,15 @@ func NewReverseProxy(cfg ReverseProxyConfig) *ReverseProxy {
 		transportConfig: transportCfg,
 		transportPool:   transportPool,
 		bypass:          NewTargetBypassMatcher(cfg.ProxyBypassRules),
+		dialTimeout:     cfg.DialTimeout,
+		dialLimiter:     cfg.DialLimiter,
 	}
 }
 
 func (p *ReverseProxy) outboundHTTPTransport(routed routedOutbound) (*http.Transport, *ProxyError) {
 	p.transportPoolOnce.Do(func() {
 		if p.transportPool == nil {
-			p.transportPool = NewOutboundTransportPool(p.transportConfig)
+			p.transportPool = NewOutboundTransportPoolWithLimiter(p.transportConfig, p.dialLimiter)
 		}
 	})
 	return p.transportPool.Get(routed.Route.NodeHash, routed.Outbound, p.metricsSink)
@@ -91,7 +101,7 @@ func (p *ReverseProxy) outboundHTTPTransport(routed routedOutbound) (*http.Trans
 
 func (p *ReverseProxy) directHTTPTransport() *http.Transport {
 	p.directOnce.Do(func() {
-		p.directTransport = newDirectHTTPTransport(p.transportConfig, p.metricsSink)
+		p.directTransport = newDirectHTTPTransport(p.transportConfig, p.metricsSink, p.dialLimiter)
 	})
 	return p.directTransport
 }

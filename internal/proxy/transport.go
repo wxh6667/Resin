@@ -17,12 +17,25 @@ type OutboundTransportConfig struct {
 	MaxIdleConns        int
 	MaxIdleConnsPerHost int
 	IdleConnTimeout     time.Duration
+	// DialTimeout bounds one upstream TCP connect. It is applied as a context
+	// deadline for outbound-backed dials and as net.Dialer.Timeout for direct
+	// dials, so a black-holed endpoint cannot occupy a socket for the kernel's
+	// SYN retry window (~131s with tcp_syn_retries=6).
+	DialTimeout time.Duration
+	// TLSHandshakeTimeout bounds the TLS handshake stage.
+	TLSHandshakeTimeout time.Duration
+	// ResponseHeaderTimeout bounds waiting for the upstream response headers.
+	// Zero disables it (http.Transport semantics); the connection body is not
+	// covered by this timeout.
+	ResponseHeaderTimeout time.Duration
 }
 
 const (
 	defaultTransportMaxIdleConns        = 1024
 	defaultTransportMaxIdleConnsPerHost = 64
 	defaultTransportIdleConnTimeout     = 90 * time.Second
+	defaultTransportDialTimeout         = 5 * time.Second
+	defaultTransportTLSHandshakeTimeout = 10 * time.Second
 )
 
 func normalizeOutboundTransportConfig(cfg OutboundTransportConfig) OutboundTransportConfig {
@@ -35,6 +48,12 @@ func normalizeOutboundTransportConfig(cfg OutboundTransportConfig) OutboundTrans
 	if cfg.IdleConnTimeout <= 0 {
 		cfg.IdleConnTimeout = defaultTransportIdleConnTimeout
 	}
+	if cfg.DialTimeout <= 0 {
+		cfg.DialTimeout = defaultTransportDialTimeout
+	}
+	if cfg.TLSHandshakeTimeout <= 0 {
+		cfg.TLSHandshakeTimeout = defaultTransportTLSHandshakeTimeout
+	}
 	return cfg
 }
 
@@ -43,6 +62,7 @@ func normalizeOutboundTransportConfig(cfg OutboundTransportConfig) OutboundTrans
 // are reused and can be evicted on node removal.
 type OutboundTransportPool struct {
 	config     OutboundTransportConfig
+	limiter    *DialLimiter
 	transports *xsync.Map[node.Hash, outboundTransportEntry]
 }
 
@@ -60,9 +80,17 @@ func newOutboundTransportPoolWithConfig(cfg OutboundTransportConfig) *OutboundTr
 }
 
 // NewOutboundTransportPool creates a transport pool with normalized settings.
+// Dials are not limited; use NewOutboundTransportPoolWithLimiter to share a cap.
 func NewOutboundTransportPool(cfg OutboundTransportConfig) *OutboundTransportPool {
+	return NewOutboundTransportPoolWithLimiter(cfg, nil)
+}
+
+// NewOutboundTransportPoolWithLimiter creates a transport pool whose dials are
+// gated by limiter. A nil limiter means unlimited.
+func NewOutboundTransportPoolWithLimiter(cfg OutboundTransportConfig, limiter *DialLimiter) *OutboundTransportPool {
 	return &OutboundTransportPool{
 		config:     normalizeOutboundTransportConfig(cfg),
+		limiter:    limiter,
 		transports: xsync.NewMap[node.Hash, outboundTransportEntry](),
 	}
 }
@@ -131,7 +159,15 @@ func (p *OutboundTransportPool) CloseAll() {
 func (p *OutboundTransportPool) newReusableOutboundTransport(ob adapter.Outbound, sink MetricsEventSink) *http.Transport {
 	return &http.Transport{
 		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
-			conn, err := ob.DialContext(netutil.WithoutHTTPTrace(ctx), network, M.ParseSocksaddr(addr))
+			if !p.limiter.acquire() {
+				return nil, errDialSaturated
+			}
+			defer p.limiter.release()
+			// The outbound applies its own dial deadline, so bound the call
+			// here: ctx is the only place the forward path can enforce it.
+			dialCtx, cancel := context.WithTimeout(ctx, p.config.DialTimeout)
+			defer cancel()
+			conn, err := ob.DialContext(netutil.WithoutHTTPTrace(dialCtx), network, M.ParseSocksaddr(addr))
 			if err != nil {
 				return nil, err
 			}
@@ -141,19 +177,25 @@ func (p *OutboundTransportPool) newReusableOutboundTransport(ob adapter.Outbound
 			}
 			return conn, nil
 		},
-		DisableKeepAlives:   false,
-		ForceAttemptHTTP2:   true,
-		MaxIdleConns:        p.config.MaxIdleConns,
-		MaxIdleConnsPerHost: p.config.MaxIdleConnsPerHost,
-		IdleConnTimeout:     p.config.IdleConnTimeout,
+		DisableKeepAlives:     false,
+		ForceAttemptHTTP2:     true,
+		MaxIdleConns:          p.config.MaxIdleConns,
+		MaxIdleConnsPerHost:   p.config.MaxIdleConnsPerHost,
+		IdleConnTimeout:       p.config.IdleConnTimeout,
+		TLSHandshakeTimeout:   p.config.TLSHandshakeTimeout,
+		ResponseHeaderTimeout: p.config.ResponseHeaderTimeout,
 	}
 }
 
-func newDirectHTTPTransport(cfg OutboundTransportConfig, sink MetricsEventSink) *http.Transport {
+func newDirectHTTPTransport(cfg OutboundTransportConfig, sink MetricsEventSink, limiter *DialLimiter) *http.Transport {
 	cfg = normalizeOutboundTransportConfig(cfg)
-	dialer := &net.Dialer{}
+	dialer := &net.Dialer{Timeout: cfg.DialTimeout, KeepAlive: 30 * time.Second}
 	return &http.Transport{
 		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			if !limiter.acquire() {
+				return nil, errDialSaturated
+			}
+			defer limiter.release()
 			conn, err := dialer.DialContext(ctx, network, addr)
 			if err != nil {
 				return nil, err
@@ -164,10 +206,12 @@ func newDirectHTTPTransport(cfg OutboundTransportConfig, sink MetricsEventSink) 
 			}
 			return conn, nil
 		},
-		DisableKeepAlives:   false,
-		ForceAttemptHTTP2:   true,
-		MaxIdleConns:        cfg.MaxIdleConns,
-		MaxIdleConnsPerHost: cfg.MaxIdleConnsPerHost,
-		IdleConnTimeout:     cfg.IdleConnTimeout,
+		DisableKeepAlives:     false,
+		ForceAttemptHTTP2:     true,
+		MaxIdleConns:          cfg.MaxIdleConns,
+		MaxIdleConnsPerHost:   cfg.MaxIdleConnsPerHost,
+		IdleConnTimeout:       cfg.IdleConnTimeout,
+		TLSHandshakeTimeout:   cfg.TLSHandshakeTimeout,
+		ResponseHeaderTimeout: cfg.ResponseHeaderTimeout,
 	}
 }

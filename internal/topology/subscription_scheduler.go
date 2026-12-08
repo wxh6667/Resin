@@ -405,7 +405,15 @@ func (s *SubscriptionScheduler) UpdateSubscription(sub *subscription.Subscriptio
 	started = time.Now()
 	refreshedManagedNodes := subscription.NewManagedNodes()
 	rawByHash := make(map[node.Hash][]byte)
+	droppedUnroutable := 0
 	parsedCount, err := subscription.ParseGeneralSubscriptionStream(body, func(p subscription.ParsedNode) bool {
+		// Literal loopback/private/link-local/CGNAT/reserved servers can never
+		// be reached. Keeping them only burns probe dial time and leaves
+		// half-open sockets for the kernel SYN retry window.
+		if subscription.UnroutableServer(p.RawOptions) {
+			droppedUnroutable++
+			return true
+		}
 		h := node.HashFromRawOptions(p.RawOptions)
 		existing, _ := refreshedManagedNodes.LoadNode(h)
 		existing.Tags = append(existing.Tags, p.Tag)
@@ -424,6 +432,9 @@ func (s *SubscriptionScheduler) UpdateSubscription(sub *subscription.Subscriptio
 	parseDuration := time.Since(started)
 	stat.ParseMS = parseDuration.Milliseconds()
 	stat.Parsed = parsedCount
+	if droppedUnroutable > 0 {
+		log.Printf("[scheduler] %s: dropped %d nodes with unroutable server address", sub.ID, droppedUnroutable)
+	}
 	// Release the downloaded/normalized body before the apply phase so the
 	// peak does not hold both the raw subscription and the merged views.
 	body = nil

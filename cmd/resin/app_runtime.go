@@ -418,13 +418,17 @@ func (a *resinApp) buildNetworkServers(engine *state.StateEngine) error {
 	)
 
 	proxyEvents := a.buildProxyEvents()
+	dialLimiter := proxy.NewDialLimiter(a.envCfg.ProxyMaxInflightDials)
 	outboundTransportCfg := proxy.OutboundTransportConfig{
-		MaxIdleConns:        a.envCfg.ProxyTransportMaxIdleConns,
-		MaxIdleConnsPerHost: a.envCfg.ProxyTransportMaxIdleConnsPerHost,
-		IdleConnTimeout:     a.envCfg.ProxyTransportIdleConnTimeout,
+		MaxIdleConns:          a.envCfg.ProxyTransportMaxIdleConns,
+		MaxIdleConnsPerHost:   a.envCfg.ProxyTransportMaxIdleConnsPerHost,
+		IdleConnTimeout:       a.envCfg.ProxyTransportIdleConnTimeout,
+		DialTimeout:           a.envCfg.ProxyDialTimeout,
+		TLSHandshakeTimeout:   a.envCfg.ProxyTLSHandshakeTimeout,
+		ResponseHeaderTimeout: a.envCfg.ProxyResponseHeaderTimeout,
 	}
 	if a.transportPool == nil {
-		a.transportPool = proxy.NewOutboundTransportPool(outboundTransportCfg)
+		a.transportPool = proxy.NewOutboundTransportPoolWithLimiter(outboundTransportCfg, dialLimiter)
 	}
 
 	forwardProxy := proxy.NewForwardProxy(proxy.ForwardProxyConfig{
@@ -439,6 +443,8 @@ func (a *resinApp) buildNetworkServers(engine *state.StateEngine) error {
 		ProxyBypassRules:       a.envCfg.ProxyBypassRules,
 		TunnelFirstByteTimeout: a.envCfg.TunnelFirstByteTimeout,
 		ConnectDialRetries:     a.envCfg.ConnectDialRetries,
+		DialTimeout:            a.envCfg.ProxyDialTimeout,
+		DialLimiter:            dialLimiter,
 	})
 
 	reverseProxy := proxy.NewReverseProxy(proxy.ReverseProxyConfig{
@@ -453,6 +459,8 @@ func (a *resinApp) buildNetworkServers(engine *state.StateEngine) error {
 		OutboundTransport: outboundTransportCfg,
 		TransportPool:     a.transportPool,
 		ProxyBypassRules:  a.envCfg.ProxyBypassRules,
+		DialTimeout:       a.envCfg.ProxyDialTimeout,
+		DialLimiter:       dialLimiter,
 	})
 	socks5Inbound := proxy.NewSocks5Inbound(proxy.Socks5InboundConfig{
 		ProxyToken:             a.envCfg.ProxyToken,
@@ -464,6 +472,8 @@ func (a *resinApp) buildNetworkServers(engine *state.StateEngine) error {
 		ProxyBypassRules:       a.envCfg.ProxyBypassRules,
 		TunnelFirstByteTimeout: a.envCfg.TunnelFirstByteTimeout,
 		ConnectDialRetries:     a.envCfg.ConnectDialRetries,
+		DialTimeout:            a.envCfg.ProxyDialTimeout,
+		DialLimiter:            dialLimiter,
 	})
 
 	endpointManager := newEndpointRuntimeManager(

@@ -182,3 +182,36 @@ func TestScheduler_RefreshStatsShowsInFlight(t *testing.T) {
 		t.Fatalf("still in flight after completion: %+v", snapshot[0])
 	}
 }
+
+func TestScheduler_RefreshDropsUnroutableServers(t *testing.T) {
+	subMgr := NewSubscriptionManager()
+	sub := subscription.NewSubscription("s2", "TestSub", "http://example.com", true, false)
+	sub.SetFetchConfig(sub.URL(), int64(time.Hour))
+	subMgr.Register(sub)
+
+	pool := NewGlobalNodePool(PoolConfig{
+		SubLookup:              subMgr.Lookup,
+		MaxLatencyTableEntries: 8,
+		MaxConsecutiveFailures: func() int { return 3 },
+	})
+
+	publicRaw := `{"type":"shadowsocks","tag":"public","server":"1.1.1.1","server_port":443}`
+	body := makeSubscriptionJSON(
+		`{"type":"shadowsocks","tag":"local","server":"127.0.0.1","server_port":443}`,
+		`{"type":"shadowsocks","tag":"link","server":"169.254.169.254","server_port":80}`,
+		publicRaw,
+	)
+	sched := NewSubscriptionScheduler(SchedulerConfig{
+		SubManager: subMgr,
+		Pool:       pool,
+		Fetcher:    makeMockFetcher(body, nil),
+	})
+	sched.UpdateSubscription(sub)
+
+	if pool.Size() != 1 {
+		t.Fatalf("pool size = %d, want 1", pool.Size())
+	}
+	if _, ok := pool.GetEntry(node.HashFromRawOptions([]byte(publicRaw))); !ok {
+		t.Fatal("routable node was not added")
+	}
+}

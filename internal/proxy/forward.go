@@ -33,6 +33,11 @@ type ForwardProxyConfig struct {
 	// ConnectDialRetries retries a failed CONNECT dial on another node.
 	// Zero disables retries.
 	ConnectDialRetries int
+	// DialTimeout bounds one upstream connect, in both the HTTP transport and
+	// the CONNECT path. Zero falls back to the transport default (5s).
+	DialTimeout time.Duration
+	// DialLimiter caps in-flight upstream dials. Nil means unlimited.
+	DialLimiter *DialLimiter
 }
 
 // ForwardProxy implements an HTTP forward proxy with Proxy-Authorization
@@ -52,6 +57,8 @@ type ForwardProxy struct {
 	bypass            *TargetBypassMatcher
 	tunnelFirstByte   time.Duration
 	connectDialRetry  int
+	dialTimeout       time.Duration
+	dialLimiter       *DialLimiter
 }
 
 // NewForwardProxy creates a new forward proxy handler.
@@ -77,13 +84,15 @@ func NewForwardProxy(cfg ForwardProxyConfig) *ForwardProxy {
 		bypass:           NewTargetBypassMatcher(cfg.ProxyBypassRules),
 		tunnelFirstByte:  cfg.TunnelFirstByteTimeout,
 		connectDialRetry: cfg.ConnectDialRetries,
+		dialTimeout:      cfg.DialTimeout,
+		dialLimiter:      cfg.DialLimiter,
 	}
 }
 
 func (p *ForwardProxy) outboundHTTPTransport(routed routedOutbound) (*http.Transport, *ProxyError) {
 	p.transportPoolOnce.Do(func() {
 		if p.transportPool == nil {
-			p.transportPool = NewOutboundTransportPool(p.transportConfig)
+			p.transportPool = NewOutboundTransportPoolWithLimiter(p.transportConfig, p.dialLimiter)
 		}
 	})
 	return p.transportPool.Get(routed.Route.NodeHash, routed.Outbound, p.metricsSink)
@@ -91,7 +100,7 @@ func (p *ForwardProxy) outboundHTTPTransport(routed routedOutbound) (*http.Trans
 
 func (p *ForwardProxy) directHTTPTransport() *http.Transport {
 	p.directOnce.Do(func() {
-		p.directTransport = newDirectHTTPTransport(p.transportConfig, p.metricsSink)
+		p.directTransport = newDirectHTTPTransport(p.transportConfig, p.metricsSink, p.dialLimiter)
 	})
 	return p.directTransport
 }
@@ -354,6 +363,8 @@ func (p *ForwardProxy) handleCONNECT(w http.ResponseWriter, r *http.Request) {
 			metricsSink: p.metricsSink,
 			bypass:      p.bypass,
 			dialRetries: p.connectDialRetry,
+			dialTimeout: p.dialTimeout,
+			limiter:     p.dialLimiter,
 		},
 		platName,
 		account,

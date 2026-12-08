@@ -49,6 +49,10 @@ type EnvConfig struct {
 	ProxyTransportMaxIdleConns                      int
 	ProxyTransportMaxIdleConnsPerHost               int
 	ProxyTransportIdleConnTimeout                   time.Duration
+	ProxyDialTimeout                                time.Duration
+	ProxyTLSHandshakeTimeout                        time.Duration
+	ProxyResponseHeaderTimeout                      time.Duration
+	ProxyMaxInflightDials                           int
 	ProxyBypassRules                                []string
 	TunnelFirstByteTimeout                          time.Duration
 	ConnectDialRetries                              int
@@ -140,6 +144,10 @@ func LoadEnvConfig() (*EnvConfig, error) {
 	cfg.ProxyTransportMaxIdleConns = envInt("RESIN_PROXY_TRANSPORT_MAX_IDLE_CONNS", 1024, &errs)
 	cfg.ProxyTransportMaxIdleConnsPerHost = envInt("RESIN_PROXY_TRANSPORT_MAX_IDLE_CONNS_PER_HOST", 64, &errs)
 	cfg.ProxyTransportIdleConnTimeout = envDuration("RESIN_PROXY_TRANSPORT_IDLE_CONN_TIMEOUT", 90*time.Second, &errs)
+	cfg.ProxyDialTimeout = envDuration("RESIN_PROXY_DIAL_TIMEOUT", 5*time.Second, &errs)
+	cfg.ProxyTLSHandshakeTimeout = envDuration("RESIN_PROXY_TLS_HANDSHAKE_TIMEOUT", 10*time.Second, &errs)
+	cfg.ProxyResponseHeaderTimeout = envDuration("RESIN_PROXY_RESPONSE_HEADER_TIMEOUT", 15*time.Second, &errs)
+	cfg.ProxyMaxInflightDials = envInt("RESIN_PROXY_MAX_INFLIGHT_DIALS", 256, &errs)
 	cfg.TunnelFirstByteTimeout = envDuration("RESIN_TUNNEL_FIRST_BYTE_TIMEOUT", 30*time.Second, &errs)
 	cfg.ConnectDialRetries = envInt("RESIN_CONNECT_DIAL_RETRIES", 1, &errs)
 	cfg.ProxyBypassRules = envDelimitedStringSlice("RESIN_PROXY_BYPASS", []string{})
@@ -315,6 +323,18 @@ func LoadEnvConfig() (*EnvConfig, error) {
 	validatePositive("RESIN_PROXY_TRANSPORT_MAX_IDLE_CONNS_PER_HOST", cfg.ProxyTransportMaxIdleConnsPerHost, &errs)
 	if cfg.ProxyTransportIdleConnTimeout <= 0 {
 		errs = append(errs, "RESIN_PROXY_TRANSPORT_IDLE_CONN_TIMEOUT must be positive")
+	}
+	if cfg.ProxyDialTimeout <= 0 {
+		errs = append(errs, "RESIN_PROXY_DIAL_TIMEOUT must be positive")
+	}
+	if cfg.ProxyTLSHandshakeTimeout <= 0 {
+		errs = append(errs, "RESIN_PROXY_TLS_HANDSHAKE_TIMEOUT must be positive")
+	}
+	if cfg.ProxyResponseHeaderTimeout < 0 {
+		errs = append(errs, "RESIN_PROXY_RESPONSE_HEADER_TIMEOUT must be non-negative (0 disables)")
+	}
+	if cfg.ProxyMaxInflightDials < 0 || cfg.ProxyMaxInflightDials > 100000 {
+		errs = append(errs, "RESIN_PROXY_MAX_INFLIGHT_DIALS must be between 0 and 100000")
 	}
 	if cfg.TunnelFirstByteTimeout < 0 {
 		errs = append(errs, "RESIN_TUNNEL_FIRST_BYTE_TIMEOUT must be non-negative (0 disables)")

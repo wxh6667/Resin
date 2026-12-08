@@ -69,13 +69,18 @@ func TestOutboundDialPreservesContextWithoutOuterHTTPTrace(t *testing.T) {
 		if httptrace.ContextClientTrace(inner) != nil {
 			t.Error("outer HTTP trace leaked into protocol dial")
 		}
-		if inner.Value(contextKey{}) != "preserved" || inner.Done() != ctx.Done() {
-			t.Error("protocol dial lost request context data or cancellation")
+		if inner.Value(contextKey{}) != "preserved" {
+			t.Error("protocol dial lost request context data")
+		}
+		select {
+		case <-inner.Done():
+			t.Error("dial context finished before the request was canceled")
+		default:
 		}
 		deadline, ok := inner.Deadline()
 		want, _ := ctx.Deadline()
-		if !ok || !deadline.Equal(want) {
-			t.Error("protocol dial lost deadline")
+		if !ok || deadline.After(want) {
+			t.Error("dial context must keep a deadline no later than the request's")
 		}
 		return nil, errors.New("dial failed")
 	}}
@@ -225,3 +230,85 @@ type blockedVersionOutbound struct {
 }
 
 func (n *blockedVersionOutbound) RoutingVersion() uint64 { close(n.entered); <-n.release; return 1 }
+
+// blockingDialOutbound blocks every dial until its context is done, so tests
+// can assert that the caller enforces a deadline.
+type blockingDialOutbound struct {
+	noopOutbound
+	entered chan struct{}
+}
+
+func (b *blockingDialOutbound) DialContext(ctx context.Context, _ string, _ M.Socksaddr) (net.Conn, error) {
+	select {
+	case b.entered <- struct{}{}:
+	default:
+	}
+	<-ctx.Done()
+	return nil, ctx.Err()
+}
+
+func TestReusableTransportBoundsDialTimeout(t *testing.T) {
+	pool := NewOutboundTransportPoolWithLimiter(OutboundTransportConfig{
+		DialTimeout:           40 * time.Millisecond,
+		TLSHandshakeTimeout:   time.Second,
+		ResponseHeaderTimeout: time.Second,
+	}, nil)
+	defer pool.CloseAll()
+	ob := &blockingDialOutbound{entered: make(chan struct{}, 1)}
+	transport := mustGetTransport(t, pool, node.Hash{11}, ob, nil)
+
+	req, err := http.NewRequest(http.MethodGet, "http://dial-bound.invalid/", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	start := time.Now()
+	if _, err := transport.RoundTrip(req); err == nil {
+		t.Fatal("expected the bounded dial to fail")
+	}
+	elapsed := time.Since(start)
+	if elapsed > time.Second {
+		t.Fatalf("dial was not bounded, took %v", elapsed)
+	}
+	if elapsed < 20*time.Millisecond {
+		t.Fatalf("dial returned before the configured timeout: %v", elapsed)
+	}
+}
+
+func TestTransportDialLimiterRejectsWhenSaturated(t *testing.T) {
+	limiter := NewDialLimiter(1)
+	if !limiter.acquire() {
+		t.Fatal("failed to occupy the only slot")
+	}
+	defer limiter.release()
+
+	pool := NewOutboundTransportPoolWithLimiter(OutboundTransportConfig{
+		DialTimeout: 50 * time.Millisecond,
+	}, limiter)
+	defer pool.CloseAll()
+	ob := &blockingDialOutbound{entered: make(chan struct{}, 1)}
+	transport := mustGetTransport(t, pool, node.Hash{12}, ob, nil)
+
+	req, err := http.NewRequest(http.MethodGet, "http://dial-saturated.invalid/", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := transport.RoundTrip(req); !errors.Is(err, errDialSaturated) {
+		t.Fatalf("expected errDialSaturated, got %v", err)
+	}
+}
+
+func TestNormalizeOutboundTransportConfigNewBounds(t *testing.T) {
+	cfg := normalizeOutboundTransportConfig(OutboundTransportConfig{
+		DialTimeout:         -1,
+		TLSHandshakeTimeout: 0,
+	})
+	if cfg.DialTimeout != defaultTransportDialTimeout {
+		t.Fatalf("DialTimeout: got %v", cfg.DialTimeout)
+	}
+	if cfg.TLSHandshakeTimeout != defaultTransportTLSHandshakeTimeout {
+		t.Fatalf("TLSHandshakeTimeout: got %v", cfg.TLSHandshakeTimeout)
+	}
+	if cfg.ResponseHeaderTimeout != 0 {
+		t.Fatalf("ResponseHeaderTimeout should keep zero (disabled), got %v", cfg.ResponseHeaderTimeout)
+	}
+}

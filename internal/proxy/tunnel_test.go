@@ -539,3 +539,48 @@ func TestPumpPreparedTunnelReader_ClientReadResetAfterIngressDoesNotFail(t *test
 		t.Fatal("expected upstream side to finish")
 	}
 }
+
+func TestPrepareConnectTunnelBoundsDialTimeout(t *testing.T) {
+	env := newProxyE2EEnv(t)
+	setProxyE2EOutboundDialFunc(t, env, func(ctx context.Context, _ string, _ M.Socksaddr) (net.Conn, error) {
+		<-ctx.Done()
+		return nil, ctx.Err()
+	})
+
+	start := time.Now()
+	prepared := prepareConnectTunnel(context.Background(), tunnelDeps{
+		router:      env.router,
+		pool:        env.pool,
+		dialTimeout: 40 * time.Millisecond,
+	}, "plat", "", "example.com:443")
+	if prepared.proxyErr != ErrUpstreamTimeout {
+		t.Fatalf("expected ErrUpstreamTimeout, got %+v", prepared)
+	}
+	if elapsed := time.Since(start); elapsed > time.Second {
+		t.Fatalf("dial was not bounded, took %v", elapsed)
+	}
+}
+
+func TestPrepareConnectTunnelRejectsWhenDialLimiterSaturated(t *testing.T) {
+	env := newProxyE2EEnv(t)
+	setProxyE2EOutboundDialFunc(t, env, func(context.Context, string, M.Socksaddr) (net.Conn, error) {
+		t.Fatal("dial must not run when the limiter is saturated")
+		return nil, errors.New("unreachable")
+	})
+
+	limiter := NewDialLimiter(1)
+	if !limiter.acquire() {
+		t.Fatal("failed to occupy the only slot")
+	}
+	defer limiter.release()
+
+	prepared := prepareConnectTunnel(context.Background(), tunnelDeps{
+		router:      env.router,
+		pool:        env.pool,
+		dialTimeout: time.Second,
+		limiter:     limiter,
+	}, "plat", "", "example.com:443")
+	if prepared.proxyErr != ErrDialSaturated {
+		t.Fatalf("expected ErrDialSaturated, got %+v", prepared)
+	}
+}

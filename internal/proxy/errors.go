@@ -88,7 +88,17 @@ var (
 		ResinError: "INTERNAL_ERROR",
 		Message:    "Internal proxy error",
 	}
+	ErrDialSaturated = &ProxyError{
+		HTTPCode:   http.StatusServiceUnavailable,
+		ResinError: "DIAL_SATURATED",
+		Message:    "Too many in-flight upstream dials",
+	}
 )
+
+// errDialSaturated is the sentinel returned by dial paths when the shared
+// DialLimiter has no free slot. http.Transport wraps it in *url.Error, so
+// classification uses errors.Is rather than a direct comparison.
+var errDialSaturated = errors.New("proxy: dial concurrency saturated")
 
 // writeProxyError writes a standardised proxy error response.
 // For 407 responses, the Proxy-Authenticate header is added automatically.
@@ -113,6 +123,9 @@ func classifyUpstreamError(err error) *ProxyError {
 	if errors.Is(err, routing.ErrNoAvailableRelay) {
 		return ErrNoAvailableRelay
 	}
+	if errors.Is(err, errDialSaturated) {
+		return ErrDialSaturated
+	}
 	// Client-initiated cancel — not a node failure.
 	if errors.Is(err, context.Canceled) {
 		return nil
@@ -135,6 +148,9 @@ func classifyConnectError(err error) *ProxyError {
 	}
 	if errors.Is(err, routing.ErrNoAvailableRelay) {
 		return ErrNoAvailableRelay
+	}
+	if errors.Is(err, errDialSaturated) {
+		return ErrDialSaturated
 	}
 	if errors.Is(err, context.Canceled) {
 		return nil

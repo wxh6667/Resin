@@ -596,6 +596,64 @@ func assertEqual[T comparable](t *testing.T, name string, got, want T) {
 	}
 }
 
+func unsetEnv(t *testing.T, keys ...string) {
+	t.Helper()
+	for _, key := range keys {
+		prev, ok := os.LookupEnv(key)
+		if err := os.Unsetenv(key); err != nil {
+			t.Fatalf("unset %s: %v", key, err)
+		}
+		t.Cleanup(func() {
+			if ok {
+				_ = os.Setenv(key, prev)
+				return
+			}
+			_ = os.Unsetenv(key)
+		})
+	}
+}
+
+func TestLoadEnvConfig_ProxyDialDefaults(t *testing.T) {
+	unsetEnv(t,
+		"RESIN_PROXY_DIAL_TIMEOUT",
+		"RESIN_PROXY_TLS_HANDSHAKE_TIMEOUT",
+		"RESIN_PROXY_RESPONSE_HEADER_TIMEOUT",
+		"RESIN_PROXY_MAX_INFLIGHT_DIALS",
+	)
+	setEnvs(t, requiredEnvs())
+
+	cfg, err := LoadEnvConfig()
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	assertEqual(t, "ProxyDialTimeout", cfg.ProxyDialTimeout, 5*time.Second)
+	assertEqual(t, "ProxyTLSHandshakeTimeout", cfg.ProxyTLSHandshakeTimeout, 10*time.Second)
+	assertEqual(t, "ProxyResponseHeaderTimeout", cfg.ProxyResponseHeaderTimeout, 15*time.Second)
+	assertEqual(t, "ProxyMaxInflightDials", cfg.ProxyMaxInflightDials, 256)
+}
+
+func TestLoadEnvConfig_InvalidProxyDialBounds(t *testing.T) {
+	envs := requiredEnvs()
+	envs["RESIN_PROXY_DIAL_TIMEOUT"] = "0s"
+	envs["RESIN_PROXY_TLS_HANDSHAKE_TIMEOUT"] = "0s"
+	envs["RESIN_PROXY_RESPONSE_HEADER_TIMEOUT"] = "-1s"
+	envs["RESIN_PROXY_MAX_INFLIGHT_DIALS"] = "-1"
+	setEnvs(t, envs)
+
+	_, err := LoadEnvConfig()
+	if err == nil {
+		t.Fatal("expected error for invalid proxy dial bounds")
+	}
+	for _, name := range []string{
+		"RESIN_PROXY_DIAL_TIMEOUT",
+		"RESIN_PROXY_TLS_HANDSHAKE_TIMEOUT",
+		"RESIN_PROXY_RESPONSE_HEADER_TIMEOUT",
+		"RESIN_PROXY_MAX_INFLIGHT_DIALS",
+	} {
+		assertContains(t, err.Error(), name)
+	}
+}
+
 func assertContains(t *testing.T, s, substr string) {
 	t.Helper()
 	if !strings.Contains(s, substr) {
