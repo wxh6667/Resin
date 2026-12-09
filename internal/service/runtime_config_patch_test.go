@@ -478,6 +478,30 @@ func TestPatchRuntimeConfig_RejectsInvalidProbeSamplesAndFallbacks(t *testing.T)
 	}
 }
 
+func TestPatchRuntimeConfig_SweepTimeoutFields(t *testing.T) {
+	h := newPatchHarness(t)
+
+	updated, err := h.cp.PatchRuntimeConfig([]byte(`{"coarse_dial_timeout_short":"3s","probe_total_budget":"12s"}`))
+	if err != nil {
+		t.Fatalf("PatchRuntimeConfig: %v", err)
+	}
+	if got := time.Duration(updated.CoarseDialTimeoutShort); got != 3*time.Second {
+		t.Fatalf("coarse_dial_timeout_short: got %v, want 3s", got)
+	}
+	if got := time.Duration(updated.ProbeTotalBudget); got != 12*time.Second {
+		t.Fatalf("probe_total_budget: got %v, want 12s", got)
+	}
+
+	for _, body := range []string{
+		`{"coarse_dial_timeout_short":"500ms"}`,
+		`{"probe_total_budget":"999ms"}`,
+	} {
+		if _, err := h.cp.PatchRuntimeConfig([]byte(body)); err == nil {
+			t.Fatalf("expected validation error for %s", body)
+		}
+	}
+}
+
 func TestPatchRuntimeConfig_MediaFields(t *testing.T) {
 	h := newPatchHarness(t)
 

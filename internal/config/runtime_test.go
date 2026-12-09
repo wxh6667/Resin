@@ -133,6 +133,66 @@ func TestRuntimeConfig_NormalizeFillsNewFields(t *testing.T) {
 	}
 }
 
+func TestRuntimeConfig_CoarseDialTimeoutDefault(t *testing.T) {
+	cfg := NewDefaultRuntimeConfig()
+	if got := time.Duration(cfg.CoarseDialTimeout); got != 5*time.Second {
+		t.Fatalf("coarse_dial_timeout: got %v, want 5s", got)
+	}
+}
+
+func TestRuntimeConfig_NormalizeCoarseDialTimeout(t *testing.T) {
+	for _, in := range []Duration{0, Duration(-time.Second)} {
+		cfg := &RuntimeConfig{CoarseDialTimeout: in}
+		cfg.Normalize()
+		if got := time.Duration(cfg.CoarseDialTimeout); got != 5*time.Second {
+			t.Fatalf("coarse_dial_timeout normalize from %v: got %v, want 5s", time.Duration(in), got)
+		}
+	}
+
+	// A configured timeout above the default must be preserved.
+	cfg := &RuntimeConfig{CoarseDialTimeout: Duration(7 * time.Second)}
+	cfg.Normalize()
+	if got := time.Duration(cfg.CoarseDialTimeout); got != 7*time.Second {
+		t.Fatalf("coarse_dial_timeout should preserve configured value, got %v", got)
+	}
+}
+
+func TestRuntimeConfig_CoarseDialTimeoutShortAndProbeTotalBudgetDefaults(t *testing.T) {
+	cfg := NewDefaultRuntimeConfig()
+	if got := time.Duration(cfg.CoarseDialTimeoutShort); got != 2*time.Second {
+		t.Fatalf("coarse_dial_timeout_short: got %v, want 2s", got)
+	}
+	if got := time.Duration(cfg.ProbeTotalBudget); got != 10*time.Second {
+		t.Fatalf("probe_total_budget: got %v, want 10s", got)
+	}
+}
+
+func TestRuntimeConfig_NormalizeCoarseDialTimeoutShortAndProbeTotalBudget(t *testing.T) {
+	for _, in := range []Duration{0, Duration(-time.Second)} {
+		cfg := &RuntimeConfig{CoarseDialTimeoutShort: in, ProbeTotalBudget: in}
+		cfg.Normalize()
+		if got := time.Duration(cfg.CoarseDialTimeoutShort); got != 2*time.Second {
+			t.Fatalf("coarse_dial_timeout_short normalize from %v: got %v, want 2s", time.Duration(in), got)
+		}
+		if got := time.Duration(cfg.ProbeTotalBudget); got != 10*time.Second {
+			t.Fatalf("probe_total_budget normalize from %v: got %v, want 10s", time.Duration(in), got)
+		}
+	}
+
+	// Configured values above the defaults must be preserved.
+	cfg := &RuntimeConfig{
+		CoarseDialTimeoutShort: Duration(3 * time.Second),
+		ProbeTotalBudget:       Duration(15 * time.Second),
+	}
+	cfg.Normalize()
+	if got := time.Duration(cfg.CoarseDialTimeoutShort); got != 3*time.Second {
+		t.Fatalf("coarse_dial_timeout_short should preserve configured value, got %v", got)
+	}
+	if got := time.Duration(cfg.ProbeTotalBudget); got != 15*time.Second {
+		t.Fatalf("probe_total_budget should preserve configured value, got %v", got)
+	}
+}
+
 func TestRuntimeConfig_NormalizeMediaDefaults(t *testing.T) {
 	cfg := &RuntimeConfig{}
 	cfg.Normalize()

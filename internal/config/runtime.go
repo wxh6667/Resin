@@ -20,6 +20,17 @@ type RuntimeConfig struct {
 	MaxEgressTestInterval           Duration `json:"max_egress_test_interval"`
 	MaxMediaProbeInterval           Duration `json:"max_media_probe_interval"`
 
+	// Probe scheduling (hot-updatable; no code change needed to tune them)
+	HealthyProbeInterval    Duration `json:"healthy_probe_interval"`
+	KnownDeadProbeInterval  Duration `json:"known_dead_probe_interval"`
+	EgressRetryInterval     Duration `json:"egress_retry_interval"`
+	EgressRetryIntervalSlow Duration `json:"egress_retry_interval_slow"`
+	DeadProbeMaxInterval    Duration `json:"dead_probe_max_interval"`
+	CoarseDialTimeout       Duration `json:"coarse_dial_timeout"`
+	CoarseDialTimeoutShort  Duration `json:"coarse_dial_timeout_short"`
+	ProbeTotalBudget        Duration `json:"probe_total_budget"`
+	CoarseFailOpenEvery     int      `json:"coarse_fail_open_every"`
+
 	// Media unlock labels
 	MediaCheck     bool     `json:"media_check"`
 	MediaPlatforms []string `json:"media_platforms"`
@@ -70,8 +81,18 @@ func NewDefaultRuntimeConfig() *RuntimeConfig {
 		MaxAuthorityLatencyTestInterval: Duration(3 * time.Hour),
 		MaxEgressTestInterval:           Duration(24 * time.Hour),
 		MaxMediaProbeInterval:           Duration(12 * time.Hour),
-		MediaCheck:                      false,
-		MediaPlatforms:                  DefaultMediaPlatforms(),
+
+		HealthyProbeInterval:    Duration(10 * time.Minute),
+		KnownDeadProbeInterval:  Duration(30 * time.Minute),
+		EgressRetryInterval:     Duration(8 * time.Hour),
+		EgressRetryIntervalSlow: Duration(7 * 24 * time.Hour),
+		DeadProbeMaxInterval:    Duration(7 * 24 * time.Hour),
+		CoarseDialTimeout:       Duration(5 * time.Second),
+		CoarseDialTimeoutShort:  Duration(2 * time.Second),
+		ProbeTotalBudget:        Duration(10 * time.Second),
+		CoarseFailOpenEvery:     5,
+		MediaCheck:              false,
+		MediaPlatforms:          DefaultMediaPlatforms(),
 
 		LatencyTestURL:      "https://www.gstatic.com/generate_204",
 		LatencyFallbackURLs: []string{},
@@ -106,5 +127,32 @@ func (c *RuntimeConfig) Normalize() {
 	}
 	if c.MediaPlatforms == nil {
 		c.MediaPlatforms = DefaultMediaPlatforms()
+	}
+	if c.HealthyProbeInterval <= 0 {
+		c.HealthyProbeInterval = Duration(10 * time.Minute)
+	}
+	if c.KnownDeadProbeInterval <= 0 {
+		c.KnownDeadProbeInterval = Duration(30 * time.Minute)
+	}
+	if c.EgressRetryInterval <= 0 {
+		c.EgressRetryInterval = Duration(8 * time.Hour)
+	}
+	if c.EgressRetryIntervalSlow <= 0 {
+		c.EgressRetryIntervalSlow = Duration(7 * 24 * time.Hour)
+	}
+	if c.DeadProbeMaxInterval <= 0 {
+		c.DeadProbeMaxInterval = Duration(7 * 24 * time.Hour)
+	}
+	if c.CoarseDialTimeout <= 0 {
+		c.CoarseDialTimeout = Duration(5 * time.Second)
+	}
+	if c.CoarseDialTimeoutShort <= 0 {
+		c.CoarseDialTimeoutShort = Duration(2 * time.Second)
+	}
+	if c.ProbeTotalBudget <= 0 {
+		c.ProbeTotalBudget = Duration(10 * time.Second)
+	}
+	if c.CoarseFailOpenEvery <= 0 {
+		c.CoarseFailOpenEvery = 5
 	}
 }

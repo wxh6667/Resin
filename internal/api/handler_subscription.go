@@ -161,6 +161,23 @@ func HandleRefreshSubscription(cp *service.ControlPlaneService) http.HandlerFunc
 	}
 }
 
+// HandleRestoreEvictedSubscriptionNodes returns a handler for
+// POST /api/v1/subscriptions/{id}/actions/restore-evicted-nodes.
+func HandleRestoreEvictedSubscriptionNodes(cp *service.ControlPlaneService) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		id, ok := requireUUIDPathParam(w, r, "id", "subscription_id")
+		if !ok {
+			return
+		}
+		restored, err := cp.RestoreEvictedSubscriptionNodes(id)
+		if err != nil {
+			writeServiceError(w, err)
+			return
+		}
+		WriteJSON(w, http.StatusOK, map[string]int{"restored_count": restored})
+	}
+}
+
 // HandleCleanupSubscriptionCircuitOpenNodes returns a handler for
 // POST /api/v1/subscriptions/{id}/actions/cleanup-circuit-open-nodes.
 func HandleCleanupSubscriptionCircuitOpenNodes(cp *service.ControlPlaneService) http.HandlerFunc {

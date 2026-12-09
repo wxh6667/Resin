@@ -623,5 +623,54 @@ func shouldCleanupSubscriptionNode(entry *node.NodeEntry) bool {
 	if entry == nil {
 		return false
 	}
-	return entry.IsCircuitOpen() || (!entry.HasOutbound() && entry.GetLastError() != "")
+	// Only an outbound build failure disqualifies a node without an outbound.
+	// A failed probe also sets LastError and may release the outbound, which
+	// must not be treated as a broken configuration.
+	return entry.IsCircuitOpen() ||
+		(!entry.HasOutbound() && strings.HasPrefix(entry.GetLastError(), "outbound build:"))
+}
+
+// RestoreEvictedSubscriptionNodes clears the eviction mark on every node held
+// by the subscription. The pool is not rebuilt synchronously: the next refresh
+// re-adds restored nodes that are missing from the pool, using the freshly
+// parsed subscription content.
+func (s *ControlPlaneService) RestoreEvictedSubscriptionNodes(id string) (int, error) {
+	sub := s.SubMgr.Lookup(id)
+	if sub == nil {
+		return 0, notFound("subscription not found")
+	}
+
+	var (
+		restored   []node.Hash
+		restoreErr error
+	)
+	sub.WithOpLock(func() {
+		locked := s.SubMgr.Lookup(id)
+		if locked == nil {
+			restoreErr = notFound("subscription not found")
+			return
+		}
+		current := locked.ManagedNodes()
+		next := subscription.NewManagedNodes()
+		current.RangeNodes(func(h node.Hash, managed subscription.ManagedNode) bool {
+			if managed.Evicted {
+				managed.Evicted = false
+				restored = append(restored, h)
+			}
+			next.StoreNode(h, managed)
+			return true
+		})
+		locked.SwapManagedNodes(next)
+	})
+	if restoreErr != nil {
+		return 0, restoreErr
+	}
+
+	// Persist the cleared eviction marks so a restart keeps the nodes active.
+	if s.Engine != nil {
+		for _, h := range restored {
+			s.Engine.MarkSubscriptionNode(id, h.Hex())
+		}
+	}
+	return len(restored), nil
 }

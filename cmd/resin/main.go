@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
+	"net"
 	"net/netip"
 	"os"
 	"runtime"
@@ -267,8 +268,14 @@ func newTopologyRuntime(
 	probeMgr := probe.NewProbeManager(probe.ProbeConfig{
 		EnsureOutbound:  outboundMgr.EnsureNodeOutbound,
 		ReleaseOutbound: outboundMgr.RemoveNodeOutbound, // func(*node.NodeEntry)
-		Pool:            pool,
-		Concurrency:     envCfg.ProbeConcurrency,
+		// Coarse stage: short TCP connect before the full HTTP probe. No dialer
+		// timeout here: the coarse stage bounds the connect with the runtime
+		// coarse_dial_timeout, so the dialer must not override it with a
+		// shorter fixed deadline.
+		DialContext:        (&net.Dialer{}).DialContext,
+		Pool:               pool,
+		Concurrency:        envCfg.ProbeConcurrency,
+		ProbeRatePerSecond: envCfg.ProbeRatePerSecond,
 		ASNLookup: func(ip netip.Addr) node.ASNInfo {
 			res := asnReader.Lookup(ip)
 			return node.ASNInfo{Number: res.Number, Org: res.Org, IsHosting: res.IsHosting}
@@ -285,8 +292,9 @@ func newTopologyRuntime(
 				return netutil.OutboundHTTPResult{}, outbound.ErrOutboundNotReady
 			}
 			return netutil.HTTPGetViaOutbound(ctx, *outboundPtr, url, netutil.OutboundHTTPOptions{
-				Require2xx:   true,
-				MaxBodyBytes: probeMaxBodyBytes,
+				Require2xx:     true,
+				ExpectedStatus: probe.ExpectedStatusForURL(url),
+				MaxBodyBytes:   probeMaxBodyBytes,
 				OnConnLifecycle: func(op netutil.ConnLifecycleOp) {
 					if onProbeConnLifecycle != nil {
 						onProbeConnLifecycle(op)
@@ -302,6 +310,33 @@ func newTopologyRuntime(
 		},
 		MaxAuthorityLatencyTestInterval: func() time.Duration {
 			return time.Duration(runtimeConfigSnapshot(runtimeCfg).MaxAuthorityLatencyTestInterval)
+		},
+		HealthyProbeInterval: func() time.Duration {
+			return time.Duration(runtimeConfigSnapshot(runtimeCfg).HealthyProbeInterval)
+		},
+		KnownDeadProbeInterval: func() time.Duration {
+			return time.Duration(runtimeConfigSnapshot(runtimeCfg).KnownDeadProbeInterval)
+		},
+		EgressRetryInterval: func() time.Duration {
+			return time.Duration(runtimeConfigSnapshot(runtimeCfg).EgressRetryInterval)
+		},
+		EgressRetryIntervalSlow: func() time.Duration {
+			return time.Duration(runtimeConfigSnapshot(runtimeCfg).EgressRetryIntervalSlow)
+		},
+		DeadProbeMaxInterval: func() time.Duration {
+			return time.Duration(runtimeConfigSnapshot(runtimeCfg).DeadProbeMaxInterval)
+		},
+		CoarseDialTimeout: func() time.Duration {
+			return time.Duration(runtimeConfigSnapshot(runtimeCfg).CoarseDialTimeout)
+		},
+		CoarseDialTimeoutShort: func() time.Duration {
+			return time.Duration(runtimeConfigSnapshot(runtimeCfg).CoarseDialTimeoutShort)
+		},
+		ProbeTotalBudget: func() time.Duration {
+			return time.Duration(runtimeConfigSnapshot(runtimeCfg).ProbeTotalBudget)
+		},
+		CoarseFailOpenEvery: func() int {
+			return runtimeConfigSnapshot(runtimeCfg).CoarseFailOpenEvery
 		},
 		LatencyTestURL: func() string {
 			return runtimeConfigSnapshot(runtimeCfg).LatencyTestURL
@@ -779,26 +814,62 @@ func loadBootstrapNodeStatics(
 	bootstrapNowNs := time.Now().UnixNano()
 	after := ""
 	total := 0
+	workers := runtime.GOMAXPROCS(0)
+	if workers < 1 {
+		workers = 1
+	}
+	if workers > 8 {
+		workers = 8
+	}
 	for {
 		batch, err := engine.LoadNodesStaticBatch(after, bootstrapLoadBatchSize)
 		if err != nil {
 			return nil, fmt.Errorf("load nodes_static: %w", err)
 		}
-		for _, ns := range batch {
-			after = ns.Hash
-			hash, err := node.ParseHex(ns.Hash)
-			if err != nil {
-				log.Printf("[bootstrap] skip node %s: %v", ns.Hash, err)
+		if len(batch) == 0 {
+			break
+		}
+		after = batch[len(batch)-1].Hash
+
+		// Build entries (hash, JSON copy and gzip) in parallel; storing into the
+		// pool afterwards keeps the cursor and hash order deterministic.
+		entries := make([]*node.NodeEntry, len(batch))
+		var (
+			wg  sync.WaitGroup
+			idx atomic.Int64
+		)
+		for w := 0; w < workers; w++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for {
+					i := int(idx.Add(1)) - 1
+					if i >= len(batch) {
+						return
+					}
+					ns := batch[i]
+					hash, err := node.ParseHex(ns.Hash)
+					if err != nil {
+						continue
+					}
+					entry := node.NewNodeEntry(hash, append(json.RawMessage(nil), ns.RawOptions...),
+						time.Unix(0, ns.CreatedAtNs), envCfg.MaxLatencyTableEntries)
+					// Bootstrap default: treat nodes as circuit-open unless a
+					// persisted nodes_dynamic row later overrides this state.
+					entry.CircuitOpenSince.Store(bootstrapNowNs)
+					entries[i] = entry
+				}
+			}()
+		}
+		wg.Wait()
+		for _, entry := range entries {
+			if entry == nil {
 				continue
 			}
-			entry := node.NewNodeEntry(hash, append(json.RawMessage(nil), ns.RawOptions...),
-				time.Unix(0, ns.CreatedAtNs), envCfg.MaxLatencyTableEntries)
-			// Bootstrap default: treat nodes as circuit-open unless a persisted
-			// nodes_dynamic row later overrides this state.
-			entry.CircuitOpenSince.Store(bootstrapNowNs)
 			pool.LoadNodeFromBootstrap(entry)
-			hashes = append(hashes, hash)
+			hashes = append(hashes, entry.Hash)
 		}
+
 		total += len(batch)
 		if len(batch) < bootstrapLoadBatchSize {
 			break
@@ -864,42 +935,86 @@ func restoreBootstrapSubscriptionBindings(
 	subExists := make(map[string]bool)
 	afterSub, afterHash := "", ""
 	total := 0
+	workers := runtime.GOMAXPROCS(0)
+	if workers < 1 {
+		workers = 1
+	}
+	if workers > 8 {
+		workers = 8
+	}
 	for {
 		batch, err := engine.LoadSubscriptionNodesBatch(afterSub, afterHash, bootstrapLoadBatchSize)
 		if err != nil {
 			return fmt.Errorf("load subscription_nodes: %w", err)
 		}
-		for _, sn := range batch {
-			afterSub, afterHash = sn.SubscriptionID, sn.NodeHash
-			exists, seen := subExists[sn.SubscriptionID]
-			if !seen {
-				_, exists = subManager.Get(sn.SubscriptionID)
-				subExists[sn.SubscriptionID] = exists
-			}
-			if !exists {
-				continue
-			}
-			managed := managedBySub[sn.SubscriptionID]
+		if len(batch) == 0 {
+			break
+		}
+		last := batch[len(batch)-1]
+		afterSub, afterHash = last.SubscriptionID, last.NodeHash
+
+		var (
+			wg      sync.WaitGroup
+			idx     atomic.Int64
+			batchOK atomic.Int64
+			mu      sync.Mutex
+		)
+		// getManaged/subOK are shared across workers; the maps are tiny (a few
+		// subscriptions), so a mutex is cheaper than lock-free bookkeeping.
+		getManaged := func(subID string) *subscription.ManagedNodes {
+			mu.Lock()
+			defer mu.Unlock()
+			managed := managedBySub[subID]
 			if managed == nil {
 				managed = subscription.NewManagedNodes()
-				managedBySub[sn.SubscriptionID] = managed
+				managedBySub[subID] = managed
 			}
-			hash, err := node.ParseHex(sn.NodeHash)
-			if err != nil {
-				continue
-			}
-			managed.StoreNode(hash, subscription.ManagedNode{
-				Tags:    append([]string(nil), sn.Tags...),
-				Evicted: sn.Evicted,
-			})
-			// Restore runtime hold references only for non-evicted rows.
-			if !sn.Evicted {
-				if entry, ok := pool.GetEntry(hash); ok {
-					entry.AddSubscriptionID(sn.SubscriptionID)
-				}
-			}
-			total++
+			return managed
 		}
+		subOK := func(subID string) bool {
+			mu.Lock()
+			defer mu.Unlock()
+			exists, seen := subExists[subID]
+			if !seen {
+				_, exists = subManager.Get(subID)
+				subExists[subID] = exists
+			}
+			return exists
+		}
+		for w := 0; w < workers; w++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for {
+					i := int(idx.Add(1)) - 1
+					if i >= len(batch) {
+						return
+					}
+					sn := batch[i]
+					if !subOK(sn.SubscriptionID) {
+						continue
+					}
+					managed := getManaged(sn.SubscriptionID)
+					hash, err := node.ParseHex(sn.NodeHash)
+					if err != nil {
+						continue
+					}
+					managed.StoreNode(hash, subscription.ManagedNode{
+						Tags:    append([]string(nil), sn.Tags...),
+						Evicted: sn.Evicted,
+					})
+					// Restore runtime hold references only for non-evicted rows.
+					if !sn.Evicted {
+						if entry, ok := pool.GetEntry(hash); ok {
+							entry.AddSubscriptionID(sn.SubscriptionID)
+						}
+					}
+					batchOK.Add(1)
+				}
+			}()
+		}
+		wg.Wait()
+		total += int(batchOK.Load())
 		if len(batch) < bootstrapLoadBatchSize {
 			break
 		}

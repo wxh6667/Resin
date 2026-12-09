@@ -3,6 +3,7 @@ package topology
 import (
 	"log"
 	"runtime"
+	"strings"
 	"sync"
 	"time"
 
@@ -143,7 +144,13 @@ func (c *EphemeralCleaner) shouldEvictEntry(entry *node.NodeEntry, now int64, ev
 
 	// Outbound build failed and node is still without outbound.
 	// For ephemeral subscriptions, this node should be dropped quickly.
-	if !entry.HasOutbound() && entry.GetLastError() != "" {
+	//
+	// Only the outbound build error qualifies. A failed probe also sets
+	// LastError and may release the outbound (dead-node memory reclaim), but
+	// that says nothing about the node configuration: treating it as a build
+	// failure evicted every node that failed a single probe, permanently
+	// removing tens of thousands of recoverable nodes.
+	if !entry.HasOutbound() && strings.HasPrefix(entry.GetLastError(), "outbound build:") {
 		return true
 	}
 

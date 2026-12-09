@@ -1,15 +1,20 @@
 package probe
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"log"
 	"math/rand/v2"
+	"net"
+	"net/http"
 	"net/netip"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/Resinat/Resin/internal/config"
@@ -38,6 +43,10 @@ type ProbeConfig struct {
 	ReleaseOutbound func(*node.NodeEntry)
 	Pool            *topology.GlobalNodePool
 	Concurrency     int // number of async probe workers
+	// ProbeRatePerSecond caps how many probe tasks start per second across all
+	// lanes. <=0 disables the cap. It is the guard against a stalled upstream
+	// turning the probe queues into thousands of half-open sockets.
+	ProbeRatePerSecond int
 	// QueueCapacity is the per-priority async queue capacity.
 	// If <= 0, defaults to max(1024, Concurrency*4).
 	QueueCapacity int
@@ -45,10 +54,31 @@ type ProbeConfig struct {
 	// Fetcher executes HTTP via node hash. Injectable for testing.
 	Fetcher Fetcher
 
+	// DialContext runs the coarse probe stage: a short TCP connect to the
+	// proxy server before the full HTTP probe. Nil disables the coarse filter.
+	// UDP-only protocols are exempt regardless.
+	DialContext func(ctx context.Context, network, address string) (net.Conn, error)
+
 	// Interval thresholds — closures for hot-reload from RuntimeConfig.
 	MaxEgressTestInterval           func() time.Duration
 	MaxLatencyTestInterval          func() time.Duration
 	MaxAuthorityLatencyTestInterval func() time.Duration
+
+	// Probe scheduling knobs, hot-reloadable from RuntimeConfig.
+	HealthyProbeInterval    func() time.Duration
+	KnownDeadProbeInterval  func() time.Duration
+	EgressRetryInterval     func() time.Duration
+	EgressRetryIntervalSlow func() time.Duration
+	DeadProbeMaxInterval    func() time.Duration
+	CoarseDialTimeout       func() time.Duration
+	// CoarseDialTimeoutShort bounds the coarse stage for nodes that have never
+	// succeeded. A short-timeout failure is retried with CoarseDialTimeout on
+	// the next scheduled attempt.
+	CoarseDialTimeoutShort func() time.Duration
+	// ProbeTotalBudget caps the whole latency probe (all URLs and samples) for
+	// nodes that have never succeeded. Nil or <= 0 disables the cap.
+	ProbeTotalBudget    func() time.Duration
+	CoarseFailOpenEvery func() int
 
 	LatencyTestURL func() string
 	// LatencyFallbackURLs are tried in order after LatencyTestURL.
@@ -89,18 +119,30 @@ type ProbeConfig struct {
 type ProbeManager struct {
 	ensureOutbound  func(node.Hash)
 	releaseOutbound func(*node.NodeEntry)
+	dialContext     func(ctx context.Context, network, address string) (net.Conn, error)
 	pool            *topology.GlobalNodePool
-	stopCh         chan struct{}
-	stopOnce       sync.Once
-	wg             sync.WaitGroup
-	fetcher        Fetcher
-	workerCount    int
-	taskQueue      *probeTaskQueue
-	taskStates     *xsync.Map[probeTaskKey, *probeTaskState]
+	stopCh          chan struct{}
+	stopOnce        sync.Once
+	wg              sync.WaitGroup
+	fetcher         Fetcher
+	workerCount     int
+	rateGate        *probeGate
+	queues          [probeLaneCount]*probeTaskQueue
+	laneWorkers     [probeLaneCount]int
+	taskStates      *xsync.Map[probeTaskKey, *probeTaskState]
 
 	maxEgressTestInterval           func() time.Duration
 	maxLatencyTestInterval          func() time.Duration
 	maxAuthorityLatencyTestInterval func() time.Duration
+	healthyProbeIntervalFn          func() time.Duration
+	knownDeadProbeIntervalFn        func() time.Duration
+	egressRetryIntervalFn           func() time.Duration
+	egressRetryIntervalSlowFn       func() time.Duration
+	deadProbeMaxIntervalFn          func() time.Duration
+	coarseDialTimeoutFn             func() time.Duration
+	coarseDialTimeoutShortFn        func() time.Duration
+	probeTotalBudgetFn              func() time.Duration
+	coarseFailOpenEveryFn           func() int
 	latencyTestURL                  func() string
 	latencyFallbackURLs             func() []string
 	latencyProbeSamples             func() int
@@ -131,10 +173,10 @@ const (
 	egressFastIntervalMin = 5 * time.Minute
 
 	// healthyLatencyProbeInterval keeps currently routable nodes fresh enough
-	// for the 30-second routing tier. Circuit-open nodes keep the configured
-	// MaxLatencyTestInterval: the live pool is small, while re-probing tens of
-	// thousands of dead nodes every 30 seconds would be pure load.
-	healthyLatencyProbeInterval = 30 * time.Second
+	// for routing. It is 10 minutes: the healthy set alone would otherwise
+	// consume the entire fixed probe throughput, starving the egress/recovery
+	// probes that actually add usable nodes.
+	healthyLatencyProbeInterval = 10 * time.Minute
 
 	// maxDeadProbeInterval caps the stretched interval for circuit-open nodes
 	// so every dead node still gets a periodic recovery attempt.
@@ -145,7 +187,73 @@ const (
 	// tick. Healthy nodes are still scanned every tick to keep the 30-second
 	// routing tier fresh.
 	probeScanShardCount = 8
+
+	// knownDeadProbeInterval is the re-probe cadence for circuit-open nodes
+	// that have produced an egress IP before. They are the only dead nodes with
+	// a proven recovery chance, so they bypass both the dead-node backoff and
+	// the dead-pool scanning shards.
+	knownDeadProbeInterval = 30 * time.Minute
+
+	// egressRetryInterval is the export-probe retry cadence for nodes without
+	// an egress IP. A failed trace request does not mean the proxy is dead: on
+	// a large free pool most nodes can reach the latency target but the trace
+	// target fails transiently. Retrying on the dead-node backoff (48h+) leaves
+	// tens of thousands of usable nodes permanently unroutable, because the
+	// routable view requires an egress IP.
+	egressRetryInterval = 8 * time.Hour
+
+	// egressRetryIntervalSlow is the retry cadence for nodes without egress
+	// that use http/socks public proxies. Those are ~80% of a free-node pool
+	// but have a far lower success rate; probing them at the fast cadence
+	// would starve the protocol nodes (vless/vmess/trojan/...) that are the
+	// actually useful capacity.
+	egressRetryIntervalSlow = 7 * 24 * time.Hour
+
+	// coarseDialTimeout bounds the coarse TCP-connect stage. It matches the
+	// full probe's server connect timeout (5s): overseas handshakes and DNS
+	// lookups routinely take 2s+, and the coarse stage must not reject a node
+	// the full probe would accept.
+	coarseDialTimeout = 5 * time.Second
+
+	// coarseDialTimeoutShort bounds the coarse stage for nodes that have never
+	// succeeded. Calibration showed no usable endpoint needed more than 2s to
+	// connect; a short-timeout failure is not treated as dead and is retried
+	// with coarseDialTimeout on the next scheduled attempt.
+	coarseDialTimeoutShort = 2 * time.Second
+
+	// probeTotalBudget caps the whole latency probe (every URL and sample) for
+	// nodes that have never succeeded. It truncates the slow tail of
+	// unproductive probes while keeping all fallback URLs.
+	probeTotalBudget = 10 * time.Second
+
+	// coarseFailOpenEvery is how many consecutive coarse failures are tolerated
+	// before a full probe is forced through. This guarantees that a node whose
+	// TCP handshake is slow (or temporarily blocked) still gets a real chance
+	// instead of being filtered out forever.
+	coarseFailOpenEvery = 5
 )
+
+// ExpectedStatusForURL returns the exact status a probe target must answer
+// with, or 0 when any 2xx is acceptable. generate_204 targets demand 204: a
+// plain-HTTP response has no TLS validation, so the node's own server can
+// answer 200 without forwarding the request. An HTTPS generate_204 endpoint is
+// unambiguous (the real endpoint answers 204, and TLS already rejects a MITM),
+// so the exact match is safe there too; every other target still accepts any
+// 2xx.
+func ExpectedStatusForURL(rawURL string) int {
+	if strings.Contains(rawURL, "generate_204") {
+		return http.StatusNoContent
+	}
+	return 0
+}
+
+// isKnownDeadNode reports a circuit-open node that has succeeded at least once
+// (it produced an egress IP). Free-node pools show a small but real share of
+// such nodes; re-probing only those quickly restores usable capacity without
+// re-probing tens of thousands of nodes that never worked.
+func isKnownDeadNode(entry *node.NodeEntry) bool {
+	return entry.IsCircuitOpen() && entry.LastEgressUpdate.Load() > 0
+}
 
 // deadScanShard maps a node hash to a scan shard. Circuit-open nodes are only
 // examined when their shard matches the current tick; their probe intervals
@@ -171,6 +279,17 @@ const (
 	probePriorityLow
 )
 
+// probeLane separates probe work into independent worker pools so maintenance
+// or bulk work can never consume the capacity reserved for recovery probes.
+type probeLane uint8
+
+const (
+	laneRecovery probeLane = iota
+	laneMaintenance
+	laneBulk
+	probeLaneCount
+)
+
 type probeTaskKind uint8
 
 const (
@@ -186,11 +305,13 @@ type probeTaskKey struct {
 }
 
 type probeTask struct {
-	key probeTaskKey
+	key  probeTaskKey
+	lane probeLane
 }
 
 type probeTaskState struct {
 	flags atomic.Uint32
+	lane  probeLane
 }
 
 const (
@@ -262,7 +383,7 @@ func newProbeTaskQueue(highCap, normalCap, lowCap int, chooseNormalWhenBoth, cho
 		chooseNormalWhenBoth = func() bool { return rand.IntN(10) == 0 }
 	}
 	if chooseLowWhenBusy == nil {
-		chooseLowWhenBusy = func() bool { return rand.IntN(20) == 0 }
+		chooseLowWhenBusy = func() bool { return rand.IntN(10) == 0 }
 	}
 	q := &probeTaskQueue{
 		highCap:              highCap,
@@ -361,6 +482,31 @@ const (
 	egressProbeParseError
 )
 
+// allocateLaneWorkers splits the fixed worker budget across lanes. Recovery
+// probes get the majority because they add usable capacity; maintenance
+// (healthy keepalive/media) keeps a small reserve and bulk (http/socks) work
+// gets the remainder.
+func allocateLaneWorkers(concurrency int) [probeLaneCount]int {
+	if concurrency < int(probeLaneCount) {
+		return [probeLaneCount]int{concurrency, 0, 0}
+	}
+	recovery := concurrency * 45 / 100
+	maintenance := concurrency * 15 / 100
+	// Apply the per-lane floors before computing the remainder so the three
+	// lanes still sum to the configured worker budget at low concurrency.
+	if recovery < 1 {
+		recovery = 1
+	}
+	if maintenance < 1 {
+		maintenance = 1
+	}
+	bulk := concurrency - recovery - maintenance
+	if bulk < 1 {
+		bulk = 1
+	}
+	return [probeLaneCount]int{recovery, maintenance, bulk}
+}
+
 // NewProbeManager creates a new ProbeManager.
 func NewProbeManager(cfg ProbeConfig) *ProbeManager {
 	conc := cfg.Concurrency
@@ -375,18 +521,38 @@ func NewProbeManager(cfg ProbeConfig) *ProbeManager {
 		}
 	}
 
+	var queues [probeLaneCount]*probeTaskQueue
+	for lane := range queues {
+		queues[lane] = newProbeTaskQueue(queueCap, queueCap, queueCap, cfg.ChooseNormalWhenBoth, cfg.ChooseLowWhenBusy)
+	}
+	if cfg.ProbeRatePerSecond > 0 {
+		log.Printf("[probe] global rate cap: %d probe tasks/s", cfg.ProbeRatePerSecond)
+	}
+
 	return &ProbeManager{
 		ensureOutbound:                  cfg.EnsureOutbound,
 		releaseOutbound:                 cfg.ReleaseOutbound,
+		dialContext:                     cfg.DialContext,
 		pool:                            cfg.Pool,
 		stopCh:                          make(chan struct{}),
 		fetcher:                         cfg.Fetcher,
 		workerCount:                     conc,
-		taskQueue:                       newProbeTaskQueue(queueCap, queueCap, queueCap, cfg.ChooseNormalWhenBoth, cfg.ChooseLowWhenBusy),
+		rateGate:                        newProbeGate(cfg.ProbeRatePerSecond),
+		queues:                          queues,
+		laneWorkers:                     allocateLaneWorkers(conc),
 		taskStates:                      xsync.NewMap[probeTaskKey, *probeTaskState](),
 		maxEgressTestInterval:           cfg.MaxEgressTestInterval,
 		maxLatencyTestInterval:          cfg.MaxLatencyTestInterval,
 		maxAuthorityLatencyTestInterval: cfg.MaxAuthorityLatencyTestInterval,
+		healthyProbeIntervalFn:          cfg.HealthyProbeInterval,
+		knownDeadProbeIntervalFn:        cfg.KnownDeadProbeInterval,
+		egressRetryIntervalFn:           cfg.EgressRetryInterval,
+		egressRetryIntervalSlowFn:       cfg.EgressRetryIntervalSlow,
+		deadProbeMaxIntervalFn:          cfg.DeadProbeMaxInterval,
+		coarseDialTimeoutFn:             cfg.CoarseDialTimeout,
+		coarseDialTimeoutShortFn:        cfg.CoarseDialTimeoutShort,
+		probeTotalBudgetFn:              cfg.ProbeTotalBudget,
+		coarseFailOpenEveryFn:           cfg.CoarseFailOpenEvery,
 		latencyTestURL:                  cfg.LatencyTestURL,
 		latencyFallbackURLs:             cfg.LatencyFallbackURLs,
 		latencyProbeSamples:             cfg.LatencyProbeSamples,
@@ -426,12 +592,14 @@ func (m *ProbeManager) Start() {
 		scanloop.Run(m.stopCh, scanloop.DefaultMinInterval, scanloop.DefaultJitterRange, m.scanMedia)
 	}()
 
-	for i := 0; i < m.workerCount; i++ {
-		m.wg.Add(1)
-		go func() {
-			defer m.wg.Done()
-			m.runProbeWorker()
-		}()
+	for lane := probeLane(0); lane < probeLaneCount; lane++ {
+		for i := 0; i < m.laneWorkers[lane]; i++ {
+			m.wg.Add(1)
+			go func(lane probeLane) {
+				defer m.wg.Done()
+				m.runProbeWorker(lane)
+			}(lane)
+		}
 	}
 }
 
@@ -445,7 +613,9 @@ func (m *ProbeManager) Start() {
 func (m *ProbeManager) Stop() {
 	m.stopOnce.Do(func() {
 		close(m.stopCh)
-		m.taskQueue.StopDropPending()
+		for _, q := range m.queues {
+			q.StopDropPending()
+		}
 	})
 	m.wg.Wait()
 }
@@ -468,7 +638,7 @@ func (m *ProbeManager) TriggerImmediateMediaProbe(hash node.Hash) {
 	if !m.mediaEnabled() {
 		return
 	}
-	m.enqueueProbe(hash, probeTaskKindMedia, probePriorityLow)
+	m.enqueueProbeLane(hash, probeTaskKindMedia, probePriorityLow, laneMaintenance)
 }
 
 func (m *ProbeManager) mediaEnabled() bool {
@@ -653,7 +823,13 @@ func (m *ProbeManager) scanEgress() {
 		// Circuit-open nodes are evaluated in hash shards. Their intervals are
 		// at least an hour, so waiting a few extra ticks is immaterial, while
 		// this keeps the per-tick work bounded on a million-node dead pool.
-		if entry.IsCircuitOpen() && deadScanShard(h)%probeScanShardCount != tick%probeScanShardCount {
+		// Protocol nodes without an egress IP are exempt: they are the
+		// actually useful capacity and must get a timely trace retry.
+		hasEgress := entry.GetEgressIP().IsValid()
+		protocolNode := entry.IsProtocolOutbound()
+		if entry.IsCircuitOpen() && !isKnownDeadNode(entry) &&
+			!(protocolNode && !hasEgress) &&
+			deadScanShard(h)%probeScanShardCount != tick%probeScanShardCount {
 			return true
 		}
 
@@ -664,7 +840,28 @@ func (m *ProbeManager) scanEgress() {
 		// Check if due: lastAttempt + interval - lookahead <= now.
 		interval := effectiveEgressInterval(baseInterval, entry, now)
 		if entry.IsCircuitOpen() {
-			interval = deadNodeBackoff(interval, entry.CircuitOpenSince.Load(), now)
+			if !hasEgress {
+				// A failed trace request is not proof the proxy is dead. Retry
+				// on a bounded cadence instead of the dead-node backoff so a
+				// transient trace failure cannot keep the node unroutable for
+				// days. http/socks public proxies retry much less often.
+				if protocolNode {
+					interval = m.egressRetryInterval()
+				} else {
+					interval = m.egressRetryIntervalSlow()
+				}
+			} else {
+				interval = deadNodeBackoff(interval, entry.CircuitOpenSince.Load(), now, m.deadProbeMaxInterval())
+			}
+		} else if !hasEgress {
+			// Healthy but still without an egress IP: the node already passed a
+			// latency probe, so only the trace target is missing. Waiting the
+			// full maxEgressTestInterval (e.g. 48h) would leave it unroutable
+			// long after it proved usable; retry on the known-dead cadence so
+			// the routable view picks it up within one or two cycles.
+			if probeInterval := m.knownDeadProbeInterval(); probeInterval > 0 && interval > probeInterval {
+				interval = probeInterval
+			}
 		}
 		lastCheck := entry.LastEgressUpdateAttempt.Load()
 		if lastCheck > 0 {
@@ -675,12 +872,22 @@ func (m *ProbeManager) scanEgress() {
 		}
 
 		priority := probePriorityNormal
-		if !entry.GetEgressIP().IsValid() || entry.LastEgressUpdateAttempt.Load() == 0 {
-			// New nodes need an egress identity before they can become
-			// routable; do not let the dead-node backlog delay them.
+		lane := laneBulk
+		switch {
+		case entry.LastEgressUpdateAttempt.Load() == 0:
+			// First egress probe for a new node: run it promptly regardless of
+			// protocol so a usable node is not delayed behind the dead pool.
 			priority = probePriorityHigh
+			lane = laneRecovery
+		case protocolNode && !hasEgress:
+			// Recovery candidates for real protocols go ahead of http/socks
+			// public proxies, which are numerous and rarely usable.
+			priority = probePriorityHigh
+			lane = laneRecovery
+		case isKnownDeadNode(entry):
+			lane = laneRecovery
 		}
-		m.enqueueProbe(h, probeTaskKindEgress, priority)
+		m.enqueueProbeLane(h, probeTaskKindEgress, priority, lane)
 
 		return true
 	})
@@ -711,7 +918,73 @@ func effectiveEgressInterval(base time.Duration, entry *node.NodeEntry, now time
 // cache flush path. Immediate high-priority probes (API actions, new nodes,
 // relay recovery) bypass this backoff entirely, so recovery latency for a
 // node that comes back to life is unaffected.
-func deadNodeBackoff(base time.Duration, openSinceNano int64, now time.Time) time.Duration {
+func (m *ProbeManager) healthyProbeInterval() time.Duration {
+	if m.healthyProbeIntervalFn != nil {
+		return m.healthyProbeIntervalFn()
+	}
+	return healthyLatencyProbeInterval
+}
+
+func (m *ProbeManager) knownDeadProbeInterval() time.Duration {
+	if m.knownDeadProbeIntervalFn != nil {
+		return m.knownDeadProbeIntervalFn()
+	}
+	return knownDeadProbeInterval
+}
+
+func (m *ProbeManager) egressRetryInterval() time.Duration {
+	if m.egressRetryIntervalFn != nil {
+		return m.egressRetryIntervalFn()
+	}
+	return egressRetryInterval
+}
+
+func (m *ProbeManager) egressRetryIntervalSlow() time.Duration {
+	if m.egressRetryIntervalSlowFn != nil {
+		return m.egressRetryIntervalSlowFn()
+	}
+	return egressRetryIntervalSlow
+}
+
+func (m *ProbeManager) deadProbeMaxInterval() time.Duration {
+	if m.deadProbeMaxIntervalFn != nil {
+		return m.deadProbeMaxIntervalFn()
+	}
+	return maxDeadProbeInterval
+}
+
+func (m *ProbeManager) coarseDialTimeout() time.Duration {
+	if m.coarseDialTimeoutFn != nil {
+		return m.coarseDialTimeoutFn()
+	}
+	return coarseDialTimeout
+}
+
+func (m *ProbeManager) coarseDialTimeoutShort() time.Duration {
+	if m.coarseDialTimeoutShortFn != nil {
+		return m.coarseDialTimeoutShortFn()
+	}
+	return coarseDialTimeoutShort
+}
+
+func (m *ProbeManager) probeTotalBudget() time.Duration {
+	if m.probeTotalBudgetFn != nil {
+		return m.probeTotalBudgetFn()
+	}
+	return probeTotalBudget
+}
+
+func (m *ProbeManager) coarseFailOpenEvery() int {
+	if m.coarseFailOpenEveryFn != nil {
+		n := m.coarseFailOpenEveryFn()
+		if n > 0 {
+			return n
+		}
+	}
+	return coarseFailOpenEvery
+}
+
+func deadNodeBackoff(base time.Duration, openSinceNano int64, now time.Time, maxInterval time.Duration) time.Duration {
 	if openSinceNano <= 0 {
 		return base
 	}
@@ -752,6 +1025,11 @@ func deadNodeBackoff(base time.Duration, openSinceNano int64, now time.Time) tim
 // is bounded by the (backed-off) probe cadence.
 func (m *ProbeManager) maybeReleaseDeadOutbound(entry *node.NodeEntry) {
 	if m.releaseOutbound == nil || !entry.IsCircuitOpen() {
+		return
+	}
+	// Keep the outbound for known-good dead nodes: they are re-probed every
+	// ten minutes, and rebuilding it each cycle would burn CPU for no gain.
+	if isKnownDeadNode(entry) {
 		return
 	}
 	if entry.Outbound.Load() == nil {
@@ -831,8 +1109,15 @@ func (m *ProbeManager) scanLatency() {
 			return true // disabled node -> skip periodic probe
 		}
 
-		// Healthy nodes are scanned every tick; the dead pool is sharded.
-		if entry.IsCircuitOpen() && deadScanShard(h)%probeScanShardCount != tick%probeScanShardCount {
+		// Healthy nodes are scanned every tick; the dead pool is sharded,
+		// except known-good dead nodes and protocol nodes without egress, which
+		// are recovery candidates.
+		isKnownDead := isKnownDeadNode(entry)
+		protocolNode := entry.IsProtocolOutbound()
+		hasEgress := entry.GetEgressIP().IsValid()
+		if entry.IsCircuitOpen() && !isKnownDead &&
+			!(protocolNode && !hasEgress) &&
+			deadScanShard(h)%probeScanShardCount != tick%probeScanShardCount {
 			return true
 		}
 
@@ -841,28 +1126,58 @@ func (m *ProbeManager) scanLatency() {
 		}
 
 		priority := probePriorityNormal
-		if !entry.IsCircuitOpen() {
-			// Healthy nodes feed the 30-second routing freshness tier; they
-			// must not queue behind tens of thousands of dead-node retries.
+		switch {
+		case isKnownDead:
+			// Recovery candidates must not queue behind maintenance work.
 			priority = probePriorityHigh
+		case !entry.IsCircuitOpen():
+			// Healthy-node keepalive is maintenance: put it on the low lane so
+			// it can consume at most the low-queue quota and never starve the
+			// egress/recovery probes that add usable capacity.
+			priority = probePriorityLow
 		}
 		regularInterval := maxLatencyInterval
 		authorityInterval := maxAuthorityInterval
-		if !entry.IsCircuitOpen() {
-			if healthyLatencyProbeInterval < regularInterval {
-				regularInterval = healthyLatencyProbeInterval
+		switch {
+		case !entry.IsCircuitOpen():
+			if interval := m.healthyProbeInterval(); interval < regularInterval {
+				regularInterval = interval
 			}
-		} else {
+		case isKnownDead:
+			// Fast re-probe track: this node worked before, so give it a real
+			// chance to recover instead of the dead-node backoff.
+			if interval := m.knownDeadProbeInterval(); interval < regularInterval {
+				regularInterval = interval
+			}
+		default:
 			// Long-dead nodes back off so they cannot starve the worker pool.
 			openSince := entry.CircuitOpenSince.Load()
-			regularInterval = deadNodeBackoff(regularInterval, openSince, now)
-			authorityInterval = deadNodeBackoff(authorityInterval, openSince, now)
+			maxInterval := m.deadProbeMaxInterval()
+			if !protocolNode {
+				// http/socks dead nodes are ~80% of the pool at a ~0.3%
+				// success rate. Probing them on the ordinary backoff consumed
+				// ~70% of the whole probe channel; keep only the cap interval.
+				regularInterval = maxInterval
+				authorityInterval = maxInterval
+			} else {
+				regularInterval = deadNodeBackoff(regularInterval, openSince, now, maxInterval)
+				authorityInterval = deadNodeBackoff(authorityInterval, openSince, now, maxInterval)
+			}
+		}
+		lane := laneBulk
+		switch {
+		case isKnownDead:
+			lane = laneRecovery
+		case !entry.IsCircuitOpen():
+			lane = laneMaintenance
+		case protocolNode:
+			lane = laneRecovery
 		}
 		if m.isRegularLatencyProbeDue(entry, now, regularInterval, lookahead) {
-			m.enqueueProbe(h, probeTaskKindLatency, priority)
+			m.enqueueProbeLane(h, probeTaskKindLatency, priority, lane)
 		}
 		if m.isAuthorityLatencyProbeDue(entry, now, authorityInterval, authorities, lookahead) {
-			m.enqueueProbe(h, probeTaskKindAuthority, priority)
+			m.enqueueProbeLane(h, probeTaskKindAuthority, priority, lane)
 		}
 
 		return true
@@ -910,15 +1225,124 @@ func (m *ProbeManager) scanMedia() {
 				return true
 			}
 		}
-		m.enqueueProbe(h, probeTaskKindMedia, probePriorityLow)
+		m.enqueueProbeLane(h, probeTaskKindMedia, probePriorityLow, laneMaintenance)
 		return true
 	})
 }
 
-func (m *ProbeManager) runProbeWorker() {
+// coarseReuseWindow bounds how long a failed coarse TCP dial suppresses the
+// sibling probe tasks of the same node. Latency, authority and egress tasks for
+// one node are usually queued together, so a single dial answers all of them.
+const coarseReuseWindow = 120 * time.Second
+
+// coarseProbe is the cheap first stage: a bounded TCP connect to the proxy
+// endpoint. UDP-only protocols have no TCP listener and always pass.
+//
+// The coarse filter is deliberately conservative about what it may reject:
+// it applies to every circuit-open node, including known-dead nodes that have
+// produced an egress IP before. Those are re-probed most often, so a dead TCP
+// endpoint would otherwise cost a full 3-URL probe on every retry. Healthy
+// nodes always get the full probe. Every coarseFailOpenEvery consecutive
+// failures the filter fails open so a slow-but-working server still gets a
+// real chance.
+func (m *ProbeManager) coarseProbe(entry *node.NodeEntry) bool {
+	if m.dialContext == nil || entry.IsUDPOnly() || entry.Server == "" || entry.ServerPort == 0 {
+		return true
+	}
+	if !entry.IsCircuitOpen() {
+		return true
+	}
+	if entry.CoarseFails() >= uint32(m.coarseFailOpenEvery()) {
+		entry.ResetCoarseFails()
+		return true
+	}
+	if last := entry.CoarseFailedAt(); last > 0 && time.Since(time.Unix(0, last)) < coarseReuseWindow {
+		// A sibling task of this node already dialed the endpoint moments ago.
+		// Treat it as a coarse failure without counting another attempt.
+		return false
+	}
+	// Timeout ladder: nodes that have never succeeded start with the short
+	// timeout; once a short dial times out the node stays on the long timeout
+	// until a dial succeeds. Known-dead nodes always use the long one. A
+	// confirmed-blackhole endpoint therefore costs one short probe, not a
+	// short/long alternation on every sweep.
+	timeout := m.coarseDialTimeoutShort()
+	if entry.LastEgressUpdate.Load() > 0 || entry.CoarseShortTimedOut() {
+		timeout = m.coarseDialTimeout()
+	}
+	addr := net.JoinHostPort(entry.Server, strconv.Itoa(int(entry.ServerPort)))
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	conn, err := m.dialContext(ctx, "tcp", addr)
+	if err != nil {
+		// A DNS resolution error says nothing about the proxy: the full probe
+		// resolves through sing-box's DoH chain, so let it decide.
+		var dnsErr *net.DNSError
+		if errors.As(err, &dnsErr) {
+			return true
+		}
+		// Local resource exhaustion says nothing about the node either. Failing
+		// it would wrongly mark healthy endpoints dead under load.
+		if errors.Is(err, syscall.EADDRNOTAVAIL) || errors.Is(err, syscall.EMFILE) ||
+			errors.Is(err, syscall.ENFILE) || errors.Is(err, syscall.ENOBUFS) {
+			return true
+		}
+		entry.NoteCoarseFailure()
+		entry.MarkCoarseFailedAt(time.Now().UnixNano())
+		if !entry.CoarseShortTimedOut() {
+			// First failure was under the short timeout: escalate to the long
+			// one and keep it there. A long-timeout failure leaves the marker
+			// set, so confirmed-blackhole endpoints stay on the long path
+			// instead of alternating short/long every sweep.
+			entry.MarkCoarseShortTimedOut(true)
+		}
+		return false
+	}
+	_ = conn.Close()
+	entry.ResetCoarseFails()
+	entry.MarkCoarseFailedAt(0)
+	entry.MarkCoarseShortTimedOut(false)
+	return true
+}
+
+// applyCoarseFailure records a coarse-stage failure as an attempt only. It does
+// not submit a health failure: a coarse TCP timeout is not proof that the proxy is
+// unusable, and the node is already circuit-open anyway. The next retry will
+// coarse-filter again, with periodic fail-open full probes.
+func (m *ProbeManager) applyCoarseFailure(hash node.Hash, entry *node.NodeEntry, kind probeTaskKind) {
+	if m.onProbeEvent != nil {
+		if kind == probeTaskKindEgress {
+			m.onProbeEvent("egress")
+		} else {
+			m.onProbeEvent("latency")
+		}
+	}
+	msg := "coarse probe: tcp connect failed"
+	f := node.Feedback{LastError: &msg}
+	switch kind {
+	case probeTaskKindEgress:
+		f.Egress = true
+	case probeTaskKindAuthority:
+		f.AuthorityOnly = true
+		f.Target = m.currentLatencyTestURL()
+	default:
+		f.Target = m.currentLatencyTestURL()
+	}
+	m.pool.ApplyFeedback(hash, entry.RoutingVersion(), f)
+}
+
+func (m *ProbeManager) runProbeWorker(lane probeLane) {
 	for {
-		task, ok := m.taskQueue.Dequeue()
+		task, ok := m.queues[lane].Dequeue()
 		if !ok {
+			return
+		}
+
+		// Global rate cap across lanes. Waiting here (rather than inside the
+		// probe) bounds how fast new probe connections can be opened even when
+		// queued work is abundant, which is what keeps a stalled upstream from
+		// piling up half-open TCP sessions.
+		if !m.rateGate.wait(m.stopCh) {
 			return
 		}
 
@@ -938,6 +1362,12 @@ func (m *ProbeManager) executeTask(task probeTask) {
 		return
 	}
 	if entry.IsDisabledBySubscriptions(m.pool.MakeSubLookup()) {
+		return
+	}
+	// Coarse stage: reject unreachable proxy servers with a short TCP connect
+	// before building an outbound and waiting for the full HTTP probe.
+	if task.key.kind != probeTaskKindMedia && !m.coarseProbe(entry) {
+		m.applyCoarseFailure(task.key.hash, entry, task.key.kind)
 		return
 	}
 	if m.ensureOutbound != nil {
@@ -973,11 +1403,18 @@ func (m *ProbeManager) executeTask(task probeTask) {
 	}
 }
 
+// enqueueProbe enqueues on the recovery lane. Callers that route maintenance
+// or bulk work use enqueueProbeLane explicitly.
 func (m *ProbeManager) enqueueProbe(hash node.Hash, kind probeTaskKind, priority probePriority) bool {
+	return m.enqueueProbeLane(hash, kind, priority, laneRecovery)
+}
+
+func (m *ProbeManager) enqueueProbeLane(hash node.Hash, kind probeTaskKind, priority probePriority, lane probeLane) bool {
 	key := probeTaskKey{hash: hash, kind: kind}
 	state, _ := m.taskStates.LoadOrCompute(key, func() (*probeTaskState, bool) {
-		return &probeTaskState{}, false
+		return &probeTaskState{lane: lane}, false
 	})
+	q := m.queues[lane]
 	allowQueuedHighUpgrade := priority == probePriorityHigh
 
 	for {
@@ -1002,7 +1439,7 @@ func (m *ProbeManager) enqueueProbe(hash node.Hash, kind probeTaskKind, priority
 				if !state.flags.CompareAndSwap(flags, next) {
 					continue
 				}
-				if m.taskQueue.Enqueue(probeTask{key: key}, probePriorityHigh) {
+				if q.Enqueue(probeTask{key: key, lane: lane}, probePriorityHigh) {
 					return true
 				}
 				for {
@@ -1036,7 +1473,7 @@ func (m *ProbeManager) enqueueProbe(hash node.Hash, kind probeTaskKind, priority
 			continue
 		}
 
-		if m.taskQueue.Enqueue(probeTask{key: key}, priority) {
+		if q.Enqueue(probeTask{key: key, lane: lane}, priority) {
 			return true
 		}
 
@@ -1096,7 +1533,7 @@ func (m *ProbeManager) finishTask(key probeTaskKey, state *probeTaskState) {
 	}
 
 	if requeue {
-		if !m.taskQueue.Enqueue(probeTask{key: key}, requeuePriority) {
+		if !m.queues[state.lane].Enqueue(probeTask{key: key, lane: state.lane}, requeuePriority) {
 			m.clearDroppedState(state)
 		}
 	}
@@ -1452,11 +1889,23 @@ func (m *ProbeManager) performLatencyProbe(hash node.Hash, testURLs []string) (s
 	samples := m.currentLatencyProbeSamples()
 	selected := ""
 	successes := 0
+	attempts := 0
 	latencies := make([]time.Duration, 0, samples)
 	var lastErr error
 	var lastRelay node.RelayInfo
 
-	for i := 0; i < samples; i++ {
+	// Nodes that never succeeded get a total budget for the whole probe. It
+	// truncates the slow tail of unproductive probes; all URLs and fallbacks
+	// stay in the rotation, and known-dead/healthy nodes are never capped.
+	var deadline time.Time
+	if entry.LastEgressUpdate.Load() == 0 {
+		if budget := m.probeTotalBudget(); budget > 0 {
+			deadline = time.Now().Add(budget)
+		}
+	}
+	budgetExceeded := false
+
+	for i := 0; i < samples && !budgetExceeded; i++ {
 		// After the first success, stick to the same target so all samples
 		// describe the same path/domain; fall back only when none succeeded yet.
 		candidates := testURLs
@@ -1464,6 +1913,11 @@ func (m *ProbeManager) performLatencyProbe(hash node.Hash, testURLs []string) (s
 			candidates = []string{selected}
 		}
 		for _, testURL := range candidates {
+			if !deadline.IsZero() && time.Now().After(deadline) {
+				budgetExceeded = true
+				break
+			}
+			attempts++
 			result, err := m.fetcher(hash, testURL)
 			if err != nil {
 				lastErr = err
@@ -1480,6 +1934,10 @@ func (m *ProbeManager) performLatencyProbe(hash node.Hash, testURLs []string) (s
 			}
 			break
 		}
+	}
+
+	if budgetExceeded && attempts == 0 && lastErr == nil {
+		lastErr = fmt.Errorf("probe budget exceeded")
 	}
 
 	target := selected

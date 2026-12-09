@@ -299,6 +299,41 @@ func TestNodeEntry_CircuitBreaker(t *testing.T) {
 	}
 }
 
+func TestNodeEntry_CoarseFailedAt(t *testing.T) {
+	e := NewNodeEntry(Hash{}, nil, time.Now(), 0)
+	if got := e.CoarseFailedAt(); got != 0 {
+		t.Fatalf("coarse failure marker should be zero by default, got %d", got)
+	}
+
+	ns := time.Now().UnixNano()
+	e.MarkCoarseFailedAt(ns)
+	if got := e.CoarseFailedAt(); got != ns {
+		t.Fatalf("CoarseFailedAt() = %d, want %d", got, ns)
+	}
+
+	e.MarkCoarseFailedAt(0)
+	if got := e.CoarseFailedAt(); got != 0 {
+		t.Fatalf("CoarseFailedAt() = %d, want 0 after clear", got)
+	}
+}
+
+func TestNodeEntry_CoarseShortTimedOut(t *testing.T) {
+	e := NewNodeEntry(Hash{}, nil, time.Now(), 0)
+	if e.CoarseShortTimedOut() {
+		t.Fatal("short-timeout marker should be false by default")
+	}
+
+	e.MarkCoarseShortTimedOut(true)
+	if !e.CoarseShortTimedOut() {
+		t.Fatal("short-timeout marker should be true after marking")
+	}
+
+	e.MarkCoarseShortTimedOut(false)
+	if e.CoarseShortTimedOut() {
+		t.Fatal("short-timeout marker should be false after clearing")
+	}
+}
+
 func TestNodeEntry_LatencyCount(t *testing.T) {
 	e := NewNodeEntry(Hash{}, nil, time.Now(), 16)
 	if e.HasLatency() {
@@ -428,5 +463,30 @@ func TestNodeEntry_RawOptionsCompressionRoundTrip(t *testing.T) {
 	}
 	if got := es.RawOptions(); !bytes.Equal(got, small) {
 		t.Fatalf("small round trip mismatch: got %q", got)
+	}
+}
+
+// TestNodeEntry_ProtocolClassification verifies the outbound type is parsed
+// once at creation and drives the protocol/public-proxy classification.
+func TestNodeEntry_ProtocolClassification(t *testing.T) {
+	cases := []struct {
+		raw   string
+		want  string
+		proto bool
+	}{
+		{`{"type":"vless","server":"a"}`, "vless", true},
+		{`{"type":"VMess","server":"b"}`, "vmess", true},
+		{`{"type":"http","server":"c"}`, "http", false},
+		{`{"type":"socks","server":"d"}`, "socks", false},
+		{`not json`, "", false},
+	}
+	for _, c := range cases {
+		e := NewNodeEntry(Hash{}, []byte(c.raw), time.Now(), 0)
+		if e.Protocol != c.want {
+			t.Fatalf("protocol %q: got %q, want %q", c.raw, e.Protocol, c.want)
+		}
+		if e.IsProtocolOutbound() != c.proto {
+			t.Fatalf("IsProtocolOutbound %q: got %v, want %v", c.raw, e.IsProtocolOutbound(), c.proto)
+		}
 	}
 }

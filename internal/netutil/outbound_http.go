@@ -33,6 +33,11 @@ type OutboundHTTPOptions struct {
 	// Require2xx enforces a 2xx status; any other status is an error. It is
 	// intended for probes, whose targets answer 204/200.
 	Require2xx bool
+	// ExpectedStatus, when non-zero, accepts exactly this status and replaces
+	// the RequireStatusOK/Require2xx checks. Probes set it for plain-HTTP
+	// targets: a server that is not a proxy can answer a generate_204 URL with
+	// 200, so only an exact 204 proves the request went through the node.
+	ExpectedStatus int
 	// MaxBodyBytes caps the response body; <=0 means unlimited. Probe callers
 	// set a small cap so an untrusted node cannot stream an unbounded body.
 	MaxBodyBytes int64
@@ -68,8 +73,19 @@ func HTTPGetViaOutbound(
 	}
 	var relay atomic.Pointer[node.RelayInfo]
 	var latency atomic.Int64
+	var requestStart atomic.Pointer[time.Time]
 	defer func() {
-		result.Latency = time.Duration(latency.Load())
+		if measured := latency.Load(); measured > 0 {
+			result.Latency = time.Duration(measured)
+		} else if err == nil {
+			// No TLS handshake sample: a plain-HTTP target (or a transport that
+			// hides the handshake) still yields a usable round-trip latency.
+			// Without it, a probe that succeeds only over plain HTTP records no
+			// observation at all, and the node never satisfies "has latency".
+			if began := requestStart.Load(); began != nil {
+				result.Latency = time.Since(*began)
+			}
+		}
 		if info := relay.Load(); info != nil {
 			result.Relay = *info
 			err = info.WrapError(err)
@@ -82,6 +98,10 @@ func HTTPGetViaOutbound(
 			if err != nil {
 				return nil, err
 			}
+			// Target TLS setup precedes GotConn and may fail. Retain the actual
+			// proxy connection's identity as soon as its dial has completed.
+			info := node.RelayInfoFromConn(conn)
+			relay.Store(&info)
 			if opts.OnConnLifecycle != nil {
 				opts.OnConnLifecycle(ConnLifecycleOpen)
 				return &connCloseHook{Conn: conn, onClose: func() { opts.OnConnLifecycle(ConnLifecycleClose) }}, nil
@@ -123,6 +143,8 @@ func HTTPGetViaOutbound(
 	}
 	req = req.WithContext(httptrace.WithClientTrace(ctx, trace))
 
+	requestBegin := time.Now()
+	requestStart.Store(&requestBegin)
 	resp, err := client.Do(req)
 	if err != nil {
 		return result, err
@@ -130,11 +152,17 @@ func HTTPGetViaOutbound(
 	defer resp.Body.Close()
 	result.StatusCode = resp.StatusCode
 
-	if opts.RequireStatusOK && resp.StatusCode != http.StatusOK {
-		return result, fmt.Errorf("outbound fetch: unexpected status %d from %s", resp.StatusCode, url)
-	}
-	if opts.Require2xx && (resp.StatusCode < 200 || resp.StatusCode >= 300) {
-		return result, fmt.Errorf("outbound fetch: unexpected status %d from %s", resp.StatusCode, url)
+	if opts.ExpectedStatus != 0 {
+		if resp.StatusCode != opts.ExpectedStatus {
+			return result, fmt.Errorf("outbound fetch: unexpected status %d from %s, want %d", resp.StatusCode, url, opts.ExpectedStatus)
+		}
+	} else {
+		if opts.RequireStatusOK && resp.StatusCode != http.StatusOK {
+			return result, fmt.Errorf("outbound fetch: unexpected status %d from %s", resp.StatusCode, url)
+		}
+		if opts.Require2xx && (resp.StatusCode < 200 || resp.StatusCode >= 300) {
+			return result, fmt.Errorf("outbound fetch: unexpected status %d from %s", resp.StatusCode, url)
+		}
 	}
 
 	body, err := readBodyLimited(resp.Body, opts.MaxBodyBytes, opts.TruncateBody)

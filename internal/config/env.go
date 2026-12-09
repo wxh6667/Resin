@@ -35,6 +35,7 @@ type EnvConfig struct {
 	// Core
 	MaxLatencyTableEntries                          int
 	ProbeConcurrency                                int
+	ProbeRatePerSecond                              int
 	GeoIPUpdateSchedule                             string
 	DefaultPlatformStickyTTL                        time.Duration
 	DefaultPlatformRegexFilters                     []string
@@ -118,6 +119,7 @@ func LoadEnvConfig() (*EnvConfig, error) {
 	// --- Core ---
 	cfg.MaxLatencyTableEntries = envInt("RESIN_MAX_LATENCY_TABLE_ENTRIES", 12, &errs)
 	cfg.ProbeConcurrency = envInt("RESIN_PROBE_CONCURRENCY", 1000, &errs)
+	cfg.ProbeRatePerSecond = envInt("RESIN_PROBE_RATE_PER_SECOND", 8, &errs)
 	cfg.GeoIPUpdateSchedule = envStr("RESIN_GEOIP_UPDATE_SCHEDULE", "0 7 * * *")
 	cfg.DefaultPlatformStickyTTL = envDuration("RESIN_DEFAULT_PLATFORM_STICKY_TTL", 7*24*time.Hour, &errs)
 	cfg.DefaultPlatformRegexFilters = envStringSlice("RESIN_DEFAULT_PLATFORM_REGEX_FILTERS", []string{}, &errs)
@@ -243,6 +245,12 @@ func LoadEnvConfig() (*EnvConfig, error) {
 	validatePositive("RESIN_PROBE_CONCURRENCY", cfg.ProbeConcurrency, &errs)
 	if cfg.ProbeConcurrency > 10000 {
 		errs = append(errs, "RESIN_PROBE_CONCURRENCY must be <= 10000")
+	}
+	if cfg.ProbeRatePerSecond < 0 {
+		errs = append(errs, "RESIN_PROBE_RATE_PER_SECOND must be >= 0")
+	}
+	if cfg.ProbeRatePerSecond > 10000 {
+		errs = append(errs, "RESIN_PROBE_RATE_PER_SECOND must be <= 10000")
 	}
 	if _, err := cron.ParseStandard(cfg.GeoIPUpdateSchedule); err != nil {
 		errs = append(errs, fmt.Sprintf("RESIN_GEOIP_UPDATE_SCHEDULE: invalid cron expression %q: %v", cfg.GeoIPUpdateSchedule, err))

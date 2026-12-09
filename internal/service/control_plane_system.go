@@ -87,6 +87,15 @@ var runtimeConfigAllowedFields = map[string]bool{
 	"max_authority_latency_test_interval":      true,
 	"max_egress_test_interval":                 true,
 	"max_media_probe_interval":                 true,
+	"healthy_probe_interval":                   true,
+	"known_dead_probe_interval":                true,
+	"egress_retry_interval":                    true,
+	"egress_retry_interval_slow":               true,
+	"dead_probe_max_interval":                  true,
+	"coarse_dial_timeout":                      true,
+	"coarse_dial_timeout_short":                true,
+	"probe_total_budget":                       true,
+	"coarse_fail_open_every":                   true,
 	"media_check":                              true,
 	"media_platforms":                          true,
 	"latency_test_url":                         true,
@@ -265,6 +274,33 @@ func validateRuntimeConfig(cfg *config.RuntimeConfig) *ServiceError {
 	}
 	if time.Duration(cfg.MaxMediaProbeInterval) < minProbeInterval {
 		return invalidArg("max_media_probe_interval: must be >= 30s")
+	}
+	if time.Duration(cfg.HealthyProbeInterval) < minProbeInterval {
+		return invalidArg("healthy_probe_interval: must be >= 30s")
+	}
+	if time.Duration(cfg.KnownDeadProbeInterval) < minProbeInterval {
+		return invalidArg("known_dead_probe_interval: must be >= 30s")
+	}
+	if time.Duration(cfg.EgressRetryInterval) < minProbeInterval {
+		return invalidArg("egress_retry_interval: must be >= 30s")
+	}
+	if time.Duration(cfg.EgressRetryIntervalSlow) < minProbeInterval {
+		return invalidArg("egress_retry_interval_slow: must be >= 30s")
+	}
+	if time.Duration(cfg.DeadProbeMaxInterval) < minProbeInterval {
+		return invalidArg("dead_probe_max_interval: must be >= 30s")
+	}
+	if time.Duration(cfg.CoarseDialTimeout) < time.Second {
+		return invalidArg("coarse_dial_timeout: must be >= 1s")
+	}
+	if time.Duration(cfg.CoarseDialTimeoutShort) < time.Second {
+		return invalidArg("coarse_dial_timeout_short: must be >= 1s")
+	}
+	if time.Duration(cfg.ProbeTotalBudget) < time.Second {
+		return invalidArg("probe_total_budget: must be >= 1s")
+	}
+	if cfg.CoarseFailOpenEvery < 1 {
+		return invalidArg("coarse_fail_open_every: must be >= 1")
 	}
 	if len(cfg.MediaPlatforms) > 0 {
 		supported := make(map[string]bool)

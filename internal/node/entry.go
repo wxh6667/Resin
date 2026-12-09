@@ -43,7 +43,15 @@ type NodeEntry struct {
 	// to read them. The stored bytes are immutable after creation.
 	rawStore      []byte
 	rawCompressed bool
-	CreatedAt     time.Time
+	// Protocol is the outbound type parsed from the raw options (e.g. "vless",
+	// "http", "socks"). It is needed for probe scheduling without repeatedly
+	// decompressing and parsing RawOptions.
+	Protocol string
+	// Server/ServerPort identify the proxy endpoint for the coarse (TCP
+	// connect) probe stage. Empty when the options do not expose them.
+	Server     string
+	ServerPort uint16
+	CreatedAt  time.Time
 
 	// --- Dynamic (guarded by mu) ---
 	mu              sync.RWMutex
@@ -81,7 +89,48 @@ type NodeEntry struct {
 
 	// Routing changes are serialized by the owning pool.
 	routingState atomic.Uint64
+
+	// coarseFails counts consecutive coarse-stage TCP failures. Every few
+	// failures the coarse filter fails open and lets a full probe run, so a
+	// slow-but-working server is never permanently filtered out. Runtime-only.
+	coarseFails atomic.Uint32
+	// coarseFailedAt is the unix-nano time of the last failed coarse TCP dial.
+	// A sibling probe task (latency / authority / egress) of the same node
+	// reuses it for a short window instead of dialing the same endpoint again.
+	// Runtime-only; not persisted.
+	coarseFailedAt atomic.Int64
+	// coarseShortTimedOut marks that the last coarse dial failed under the
+	// short timeout. The next scheduled attempt uses the long timeout to catch
+	// slow or flaky endpoints. Runtime-only; not persisted.
+	coarseShortTimedOut atomic.Bool
 }
+
+// NoteCoarseFailure increments and returns the consecutive coarse-failure
+// count. Reset with ResetCoarseFails on a passed coarse stage.
+func (e *NodeEntry) NoteCoarseFailure() uint32 { return e.coarseFails.Add(1) }
+
+// ResetCoarseFails clears the consecutive coarse-failure counter.
+func (e *NodeEntry) ResetCoarseFails() { e.coarseFails.Store(0) }
+
+// CoarseFails returns the consecutive coarse-failure count.
+func (e *NodeEntry) CoarseFails() uint32 { return e.coarseFails.Load() }
+
+// MarkCoarseFailedAt records the unix-nano time of a failed coarse TCP dial.
+// Other probe tasks of the same node reuse this marker within a short window
+// instead of dialing the same endpoint again. Pass 0 to clear the marker.
+func (e *NodeEntry) MarkCoarseFailedAt(ns int64) { e.coarseFailedAt.Store(ns) }
+
+// CoarseFailedAt returns the unix-nano time of the last failed coarse TCP dial,
+// or 0 when no recent failure has been recorded.
+func (e *NodeEntry) CoarseFailedAt() int64 { return e.coarseFailedAt.Load() }
+
+// MarkCoarseShortTimedOut records whether the last coarse dial failed under
+// the short timeout. The next scheduled attempt then uses the long timeout.
+func (e *NodeEntry) MarkCoarseShortTimedOut(v bool) { e.coarseShortTimedOut.Store(v) }
+
+// CoarseShortTimedOut reports whether the last coarse dial failed under the
+// short timeout.
+func (e *NodeEntry) CoarseShortTimedOut() bool { return e.coarseShortTimedOut.Load() }
 
 // NewNodeEntry creates a NodeEntry with the given static fields.
 // maxLatencyTableEntries controls the bounded size of the regular-domain LRU
@@ -89,10 +138,14 @@ type NodeEntry struct {
 // Pass 0 to skip latency table initialization (e.g. in tests that don't need it).
 func NewNodeEntry(hash Hash, rawOptions json.RawMessage, createdAt time.Time, maxLatencyTableEntries int) *NodeEntry {
 	stored, compressed := compressRawOptions(rawOptions)
+	protocol, server, port := parseRawOutboundMeta(rawOptions)
 	e := &NodeEntry{
 		Hash:          hash,
 		rawStore:      stored,
 		rawCompressed: compressed,
+		Protocol:      protocol,
+		Server:        server,
+		ServerPort:    port,
 		CreatedAt:     createdAt,
 	}
 	e.routingState.Store(nextRoutingVersion.Add(1) << 2)
@@ -100,6 +153,78 @@ func NewNodeEntry(hash Hash, rawOptions json.RawMessage, createdAt time.Time, ma
 		e.LatencyTable = NewLatencyTable(maxLatencyTableEntries)
 	}
 	return e
+}
+
+// parseRawOutboundMeta extracts the outbound type and proxy endpoint from raw
+// options. Invalid JSON yields an empty type; such nodes are still created and
+// fail their build like before.
+func parseRawOutboundMeta(raw []byte) (protocol, server string, port uint16) {
+	var header struct {
+		Type       string `json:"type"`
+		Server     string `json:"server"`
+		ServerPort int    `json:"server_port"`
+	}
+	if err := json.Unmarshal(raw, &header); err != nil {
+		// Some subscriptions encode fields with unexpected types; recover the
+		// type alone for probe classification.
+		var t struct {
+			Type string `json:"type"`
+		}
+		_ = json.Unmarshal(raw, &t)
+		return strings.ToLower(strings.TrimSpace(t.Type)), "", 0
+	}
+	if header.ServerPort < 0 || header.ServerPort > 65535 {
+		header.ServerPort = 0
+	}
+	return strings.ToLower(strings.TrimSpace(header.Type)), strings.TrimSpace(header.Server), uint16(header.ServerPort)
+}
+
+// protocolOutboundTypes are the real proxy protocols. http/socks are public
+// proxy formats with a far lower success rate; they are probed less often so
+// protocol nodes get the probe capacity they deserve.
+var protocolOutboundTypes = map[string]struct{}{
+	"vless":       {},
+	"vmess":       {},
+	"trojan":      {},
+	"shadowsocks": {},
+	"ss":          {},
+	"hysteria":    {},
+	"hysteria2":   {},
+	"tuic":        {},
+	"wireguard":   {},
+	"shadowtls":   {},
+	"anytls":      {},
+	"tor":         {},
+	"ssh":         {},
+	"naive":       {},
+}
+
+// IsProtocolOutbound reports whether the node uses a real proxy protocol
+// rather than an http/socks public proxy.
+func (e *NodeEntry) IsProtocolOutbound() bool {
+	if e == nil {
+		return false
+	}
+	_, ok := protocolOutboundTypes[e.Protocol]
+	return ok
+}
+
+// udpOnlyProtocols tunnel over UDP/QUIC; a TCP connect to the server port fails
+// by design and must not be used as a coarse availability filter.
+var udpOnlyProtocols = map[string]struct{}{
+	"hysteria":  {},
+	"hysteria2": {},
+	"tuic":      {},
+	"wireguard": {},
+}
+
+// IsUDPOnly reports whether the outbound tunnels over UDP/QUIC.
+func (e *NodeEntry) IsUDPOnly() bool {
+	if e == nil {
+		return false
+	}
+	_, ok := udpOnlyProtocols[e.Protocol]
+	return ok
 }
 
 // rawOptionsCompressMinLen avoids gzip overhead for tiny option blobs where the

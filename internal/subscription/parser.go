@@ -134,6 +134,16 @@ func (p *GeneralSubscriptionParser) ParseStream(data []byte, emit func(ParsedNod
 		}
 	}
 
+	// Plain-text URI-line lists (no base64 wrapper) are the other large
+	// format. Streaming them avoids string/Builder copies and the full
+	// []ParsedNode slice that a million-line subscription would otherwise
+	// materialize several times over.
+	if looksLikeURILines(normalized) {
+		if count, recognized := streamURILines(normalized, emit); recognized {
+			return count, nil
+		}
+	}
+
 	attempt, err := parseSubscriptionContent(normalized)
 	if err != nil {
 		return 0, err
