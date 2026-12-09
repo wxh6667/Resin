@@ -344,15 +344,15 @@ Prerequisites: Go 1.26.10 and Node.js installed.
 # 1. Clone Resin source
 git clone https://github.com/Resinat/Resin.git
 
-# 2. Build WebUI
-cd Resin/webui
-npm install && npm run build
-cd ..
+# 2. Build WebUI and Resin core (tags are pinned in the Makefile)
+make build
 
-# 3. Build Resin core
-go build -tags "with_quic with_wireguard with_grpc with_utls" -o resin ./cmd/resin
+# Manual equivalent — all four tags are required. Without with_quic, hysteria2
+# nodes fail with "QUIC is not included in this build":
+# cd webui && npm install && npm run build && cd ..
+# go build -tags "with_quic with_wireguard with_grpc with_utls" -o bin/resin ./cmd/resin
 
-# 4. Run
+# 3. Run
 RESIN_ADMIN_TOKEN=<admin-dashboard-password> \
 RESIN_PROXY_TOKEN=<proxy-password> \
 RESIN_STATE_DIR=./data/state \
@@ -360,7 +360,7 @@ RESIN_CACHE_DIR=./data/cache \
 RESIN_LOG_DIR=./data/log \
 RESIN_LISTEN_ADDRESS=127.0.0.1 \
 RESIN_PORT=2260 \
-./resin
+./bin/resin
 ```
 </details>
 

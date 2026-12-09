@@ -330,15 +330,15 @@ RESIN_PORT=2260
 # 1. 下载 Resin 源码
 git clone https://github.com/Resinat/Resin.git
 
-# 2. 编译 WebUI
-cd Resin/webui
-npm install && npm run build
-cd ..
+# 2. 编译 WebUI 与 resin 核心（tags 已在 Makefile 中固定）
+make build
 
-# 3. 编译 resin 核心
-go build -tags "with_quic with_wireguard with_grpc with_utls" -o resin ./cmd/resin
+# 手动构建等价命令——四个 tags 缺一不可；漏掉 with_quic 时 hysteria2 节点会报
+# "QUIC is not included in this build"：
+# cd webui && npm install && npm run build && cd ..
+# go build -tags "with_quic with_wireguard with_grpc with_utls" -o bin/resin ./cmd/resin
 
-# 4. 运行程序
+# 3. 运行程序
 RESIN_ADMIN_TOKEN=【管理面板密码】 \
 RESIN_PROXY_TOKEN=【代理密码】 \
 RESIN_STATE_DIR=./data/state \
@@ -346,7 +346,7 @@ RESIN_CACHE_DIR=./data/cache \
 RESIN_LOG_DIR=./data/log \
 RESIN_LISTEN_ADDRESS=127.0.0.1 \
 RESIN_PORT=2260 \
-./resin
+./bin/resin
 ```
 </details>
 

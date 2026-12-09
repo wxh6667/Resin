@@ -1,4 +1,5 @@
 /resin
+/bin/
 .env
 sing-box-reference
 .agents

@@ -24,6 +24,8 @@ ARG VERSION
 ARG GIT_COMMIT
 ARG BUILD_TIME=unknown
 
+# Keep these tags in sync with BUILD_TAGS in the Makefile (single source of
+# truth for local/CI builds). Without with_quic, hysteria2 nodes fail.
 RUN CGO_ENABLED=0 go build -trimpath -tags "with_quic with_wireguard with_grpc with_utls" \
   -ldflags="-s -w \
   -X github.com/Resinat/Resin/internal/buildinfo.Version=${VERSION} \
