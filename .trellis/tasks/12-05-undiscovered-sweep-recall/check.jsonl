@@ -1,0 +1,2 @@
+{"file": ".trellis/tasks/12-05-undiscovered-sweep-recall/prd.md", "reason": "验收对照"}
+{"file": ".trellis/tasks/12-05-undiscovered-sweep-recall/design.md", "reason": "确认实现与设计一致，尤其 fail-open 计数与豁免条件"}

@@ -1,5 +1,7 @@
 /resin
 /bin/
+/backups/
+/.serena/
 .env
 sing-box-reference
 .agents
