@@ -414,9 +414,10 @@ func (s *SubscriptionScheduler) UpdateSubscription(sub *subscription.Subscriptio
 	droppedUnroutable := 0
 	parsedCount, err := subscription.ParseGeneralSubscriptionStream(body, func(p subscription.ParsedNode) bool {
 		// Literal loopback/private/link-local/CGNAT/reserved servers can never
-		// be reached. Keeping them only burns probe dial time and leaves
-		// half-open sockets for the kernel SYN retry window.
-		if subscription.UnroutableServer(p.RawOptions) {
+		// be reached from a remote subscription. Local subscriptions are
+		// operator-defined and legitimately point at local relays (127.0.0.1),
+		// so only apply the filter to remote sources.
+		if attemptSourceType != subscription.SourceTypeLocal && subscription.UnroutableServer(p.RawOptions) {
 			droppedUnroutable++
 			return true
 		}
@@ -424,13 +425,15 @@ func (s *SubscriptionScheduler) UpdateSubscription(sub *subscription.Subscriptio
 		existing, _ := refreshedManagedNodes.LoadNode(h)
 		existing.Tags = append(existing.Tags, p.Tag)
 		refreshedManagedNodes.StoreNode(h, existing)
-		if _, known := previousView.LoadNode(h); !known {
+		if oldNode, known := previousView.LoadNode(h); !known {
 			if _, seen := rawByHash[h]; !seen {
 				rawByHash[h] = p.RawOptions
 			}
-		} else if _, inPool := s.pool.GetEntry(h); !inPool {
-			if _, seen := rawByHash[h]; !seen {
-				rawByHash[h] = p.RawOptions
+		} else if !oldNode.Evicted {
+			if _, inPool := s.pool.GetEntry(h); !inPool {
+				if _, seen := rawByHash[h]; !seen {
+					rawByHash[h] = p.RawOptions
+				}
 			}
 		}
 		return true
@@ -513,11 +516,12 @@ func (s *SubscriptionScheduler) UpdateSubscription(sub *subscription.Subscriptio
 		sub.SwapManagedNodes(mergedManagedNodes)
 
 		for _, h := range added {
+			raw := rawByHash[h]
+			delete(rawByHash, h)
 			managed, ok := mergedManagedNodes.LoadNode(h)
 			if ok && managed.Evicted {
 				continue
 			}
-			raw := rawByHash[h]
 			if len(raw) == 0 {
 				if entry, ok := s.pool.GetEntry(h); ok {
 					raw = entry.RawOptions()
@@ -529,6 +533,8 @@ func (s *SubscriptionScheduler) UpdateSubscription(sub *subscription.Subscriptio
 			s.pool.AddNodeFromSub(h, raw, sub.ID)
 		}
 		for _, h := range kept {
+			newRaw := rawByHash[h]
+			delete(rawByHash, h)
 			managed, ok := mergedManagedNodes.LoadNode(h)
 			if ok && managed.Evicted {
 				continue
@@ -536,16 +542,14 @@ func (s *SubscriptionScheduler) UpdateSubscription(sub *subscription.Subscriptio
 			entry, exists := s.pool.GetEntry(h)
 			if !exists {
 				// Recreate entries that are no longer in the pool.
-				raw := rawByHash[h]
-				if len(raw) > 0 {
-					s.pool.AddNodeFromSub(h, raw, sub.ID)
+				if len(newRaw) > 0 {
+					s.pool.AddNodeFromSub(h, newRaw, sub.ID)
 				}
 				continue
 			}
 			// Re-adding re-evaluates the node for every platform, which is
 			// the dominant cost on large pools. Skip when neither the raw
 			// options nor the subscription tags changed.
-			newRaw := rawByHash[h]
 			rawChanged := len(newRaw) > 0 && !bytes.Equal(newRaw, entry.RawOptions())
 			oldManaged, _ := old.LoadNode(h)
 			tagsChanged := !slices.Equal(oldManaged.Tags, managed.Tags)

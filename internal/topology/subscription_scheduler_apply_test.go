@@ -183,6 +183,33 @@ func TestScheduler_RefreshStatsShowsInFlight(t *testing.T) {
 	}
 }
 
+func TestScheduler_RefreshKeepsLoopbackForLocalSubscription(t *testing.T) {
+	subMgr := NewSubscriptionManager()
+	sub := subscription.NewSubscription("s-local", "LocalSub", "", true, false)
+	sub.SetSourceType(subscription.SourceTypeLocal)
+	body := makeSubscriptionJSON(
+		`{"type":"http","tag":"local","server":"127.0.0.1","server_port":28900}`,
+	)
+	sub.SetContent(string(body))
+	subMgr.Register(sub)
+
+	pool := NewGlobalNodePool(PoolConfig{
+		SubLookup:              subMgr.Lookup,
+		MaxLatencyTableEntries: 8,
+		MaxConsecutiveFailures: func() int { return 3 },
+	})
+
+	sched := NewSubscriptionScheduler(SchedulerConfig{
+		SubManager: subMgr,
+		Pool:       pool,
+	})
+	sched.UpdateSubscription(sub)
+
+	if pool.Size() != 1 {
+		t.Fatalf("pool size = %d, want 1", pool.Size())
+	}
+}
+
 func TestScheduler_RefreshDropsUnroutableServers(t *testing.T) {
 	subMgr := NewSubscriptionManager()
 	sub := subscription.NewSubscription("s2", "TestSub", "http://example.com", true, false)
