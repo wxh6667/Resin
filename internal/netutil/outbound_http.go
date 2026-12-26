@@ -93,7 +93,15 @@ func HTTPGetViaOutbound(
 	}()
 
 	transport := &http.Transport{
-		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+		DialContext: func(_ context.Context, network, addr string) (net.Conn, error) {
+			// net/http detaches the dial context from the request context
+			// (context.WithoutCancel) so it can reuse the connection for
+			// later requests. That also strips the caller's deadline: a probe
+			// would return at its timeout while the outbound dial kept
+			// retrying SYN in the background for the kernel retry window,
+			// piling up half-open sockets and exhausting the router/CGNAT
+			// session table. Drive the dial from the request context instead
+			// so timeout and cancellation reach the outbound dial.
 			conn, err := outbound.DialContext(WithoutHTTPTrace(ctx), network, M.ParseSocksaddr(addr))
 			if err != nil {
 				return nil, err

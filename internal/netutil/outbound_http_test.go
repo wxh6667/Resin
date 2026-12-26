@@ -438,3 +438,62 @@ func (c *outboundHTTPTestMarkedConn) RelayInfo() node.RelayInfo { return c.info 
 type outboundHTTPTestBinding struct{ invalidated atomic.Bool }
 
 func (b *outboundHTTPTestBinding) Invalidate() { b.invalidated.Store(true) }
+
+// TestHTTPGetViaOutbound_RequestDeadlineReachesDial guards against net/http
+// detaching the dial context from the request context. Without the deadline
+// reaching outbound.DialContext, a probe returns at its request timeout while
+// the outbound dial keeps retrying SYN in the background for the kernel retry
+// window (~127s), piling up half-open sockets and exhausting the home router /
+// carrier CGNAT session table.
+func TestHTTPGetViaOutbound_RequestDeadlineReachesDial(t *testing.T) {
+	dialCtxCh := make(chan context.Context, 1)
+	dialDone := make(chan error, 1)
+	ob := &outboundHTTPTestOutbound{
+		Outbound: testutil.NewNoopOutbound(),
+		dialContext: func(ctx context.Context, _ string, _ M.Socksaddr) (net.Conn, error) {
+			select {
+			case dialCtxCh <- ctx:
+			default:
+			}
+			<-ctx.Done()
+			select {
+			case dialDone <- ctx.Err():
+			default:
+			}
+			return nil, ctx.Err()
+		},
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
+	defer cancel()
+	errCh := make(chan error, 1)
+	go func() {
+		_, err := HTTPGetViaOutbound(ctx, ob, "http://probe.invalid/", OutboundHTTPOptions{MaxBodyBytes: 1024})
+		errCh <- err
+	}()
+
+	var dialCtx context.Context
+	select {
+	case dialCtx = <-dialCtxCh:
+	case <-time.After(time.Second):
+		t.Fatal("outbound dial was not attempted")
+	}
+	if _, ok := dialCtx.Deadline(); !ok {
+		t.Fatal("dial context has no deadline; request timeout cannot cancel the outbound dial")
+	}
+
+	select {
+	case err := <-errCh:
+		if err == nil {
+			t.Fatal("expected HTTPGetViaOutbound to fail at the request deadline")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("HTTPGetViaOutbound did not return at the request deadline")
+	}
+
+	select {
+	case <-dialDone:
+	case <-time.After(500 * time.Millisecond):
+		t.Fatal("outbound dial was not canceled after the request deadline")
+	}
+}
